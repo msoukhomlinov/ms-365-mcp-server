@@ -109,7 +109,6 @@ import { bodyParamSchemas, buildFixedBody, type BodyParamConfig } from './lib/bo
 import logger from './logger.js';
 import {
   DRAFT_ATTACHMENT_FIELDS,
-  isDraftAttachmentList,
   mcpAppResultWithoutBody,
   mcpAppToolMeta,
   noteMcpAppTool,
@@ -148,6 +147,7 @@ interface EndpointConfig {
   returnDownloadUrl?: boolean;
   supportsTimezone?: boolean;
   supportsExpandExtendedProperties?: boolean;
+  supportsDraftAttachmentInventory?: boolean;
   llmTip?: string;
   // Replaces the Microsoft-supplied base description everywhere it is surfaced (tool
   // registration, BM25 discovery index, search-tools, get-tool-schema). Use when the
@@ -3707,7 +3707,7 @@ async function executeGraphTool(
     // (supportsExpandExtendedProperties adds one of its own just above).
     const requestedSelect = parseSelectFields(queryParams['$select']);
     const draftAttachmentProjection =
-      isDraftAttachmentList(tool.alias) &&
+      config?.supportsDraftAttachmentInventory &&
       queryParams['$select'] === DRAFT_ATTACHMENT_FIELDS &&
       queryParams['$expand'] === undefined;
     // Keyed on the Graph path, not the tool name: every tool that reaches the users
@@ -4463,7 +4463,7 @@ function registerGraphToolWithMcp(
   if (options.mcpApps) {
     const schema = fit?.paramSchema ?? paramSchema;
     const inventory =
-      isDraftAttachmentList(tool.alias) &&
+      endpointConfig?.supportsDraftAttachmentInventory &&
       schema.select?.safeParse(DRAFT_ATTACHMENT_FIELDS.split(',')).success;
     noteMcpAppTool(
       server,

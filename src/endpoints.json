@@ -284,6 +284,7 @@
     "pathPattern": "/users/{user-id}/messages/{message-id}/attachments",
     "method": "get",
     "toolName": "list-shared-mailbox-attachments",
+    "supportsDraftAttachmentInventory": true,
     "descriptionOverride": "List the attachments on a message in another user's mailbox or a shared mailbox. The user-id is the mailbox owner's ID or email address.",
     "presets": ["work"],
     "workScopes": ["Mail.Read.Shared"],
@@ -387,6 +388,7 @@
     "pathPattern": "/me/messages/{message-id}/attachments",
     "method": "get",
     "toolName": "list-mail-attachments",
+    "supportsDraftAttachmentInventory": true,
     "presets": ["mail", "outlook", "personal"],
     "scopes": ["Mail.Read"],
     "llmTip": "Lists attachments on a message: id, name, contentType, size, isInline. For document reading with --enable-attachment-urls in HTTP mode, prefer get-download-url and an external converter or downloader. For explicit bytes or without attachment URLs, call download-bytes. Both tools take target=/me/messages/{message-id}/attachments/{attachment-id}/$value (the /$value suffix returns raw bytes; the bare attachment URL embeds contentBytes in JSON which can truncate large files)."

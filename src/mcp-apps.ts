@@ -82,11 +82,6 @@ function fill(page: string, placeholder: string, content: string): string {
 
 // Only expose the draft attachment role when this exact metadata projection is accepted.
 export const DRAFT_ATTACHMENT_FIELDS = 'id,name,isInline,contentType,size,lastModifiedDateTime';
-const draftAttachmentLists = new Set(['list-mail-attachments', 'list-shared-mailbox-attachments']);
-
-export function isDraftAttachmentList(tool: string): boolean {
-  return draftAttachmentLists.has(tool);
-}
 
 interface ServerApps {
   attachmentPaging: Map<string, boolean>;
