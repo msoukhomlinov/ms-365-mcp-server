@@ -1,3 +1,4 @@
+import { setTimeout as sleepFor } from 'node:timers/promises';
 import logger from '../logger.js';
 
 /**
@@ -213,21 +214,88 @@ function isAbortError(err: unknown): boolean {
   );
 }
 
+type ResponseBody = Pick<Response, 'body' | 'arrayBuffer' | 'text'>;
+const responseBodies = new WeakMap<Response, ResponseBody>();
+
+/** Consume through this view so the attempt deadline also covers body reads. */
+export function graphResponseBody(response: Response): ResponseBody {
+  return responseBodies.get(response) ?? response;
+}
+
+function trackBody(response: Response, signal: AbortSignal, finishAttempt: () => void): Response {
+  const body = response.body;
+  if (!body) {
+    finishAttempt();
+    return response;
+  }
+
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let finished = false;
+  let onAbort: () => void;
+  const finish = () => {
+    finished = true;
+    signal.removeEventListener('abort', onAbort);
+    finishAttempt();
+    reader?.releaseLock();
+  };
+  const cancel = (reason: unknown) => {
+    const cancellation = reader ? reader.cancel(reason) : body.cancel(reason);
+    finish();
+    void cancellation.catch(() => undefined);
+  };
+
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        onAbort = () => {
+          controller.error(signal.reason);
+          cancel(signal.reason);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      },
+      async pull(controller) {
+        try {
+          reader ??= body.getReader();
+          const { done, value } = await reader.read();
+          if (finished) return;
+          if (done) {
+            finish();
+            controller.close();
+          } else {
+            controller.enqueue(value);
+          }
+        } catch (error) {
+          if (finished) return;
+          finish();
+          controller.error(error);
+        }
+      },
+      cancel,
+    },
+    { highWaterMark: 0 }
+  );
+
+  // Keep the original Response and its fetch metadata; only wrap its body for consumption.
+  responseBodies.set(response, new Response(stream));
+  return response;
+}
+
 /**
  * Wraps `fetch` with timeout + retry + circuit-breaker semantics.
- *
- * The signature mirrors `fetch` so it can drop into existing call sites:
- * pass the URL and `init`, get back a `Response`. On retriable failure
- * exhausting the budget, the final attempt's Response (or thrown error)
- * is surfaced unchanged — callers handle 429 / 5xx the same as before.
+ * Returns the original Response; Graph callers consume via `graphResponseBody`.
+ * Body failures after handing off a response do not re-enter the retry loop.
  */
 export async function fetchWithResilience(
   url: string,
   init: Parameters<typeof fetch>[1],
   config: ResilienceConfig,
   breaker: CircuitBreaker,
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void> = (ms, signal) =>
+    sleepFor(ms, undefined, { signal })
 ): Promise<Response> {
+  const callerSignal = init?.signal ?? undefined;
+  callerSignal?.throwIfAborted();
   const remainingCooldown = breaker.checkBeforeRequest();
   if (remainingCooldown !== null) {
     throw new CircuitOpenError(remainingCooldown);
@@ -238,8 +306,16 @@ export async function fetchWithResilience(
 
   let attempt = 0;
   while (true) {
+    callerSignal?.throwIfAborted();
     const controller = new AbortController();
+    const onCallerAbort = () => controller.abort(callerSignal?.reason);
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), config.fetchTimeoutMs);
+    timer.unref();
+    const finishAttempt = () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    };
 
     let response: Response | null = null;
     let networkError: unknown = null;
@@ -247,14 +323,18 @@ export async function fetchWithResilience(
       response = await fetch(url, { ...init, signal: controller.signal });
     } catch (err) {
       networkError = err;
-    } finally {
-      clearTimeout(timer);
+      finishAttempt();
+    }
+    if (callerSignal?.aborted) {
+      void response?.body?.cancel(callerSignal.reason).catch(() => undefined);
+      finishAttempt();
+      throw callerSignal.reason;
     }
 
     // Success path
     if (response !== null && !isRetriableStatus(response.status)) {
       breaker.recordSuccess();
-      return response;
+      return trackBody(response, controller.signal, finishAttempt);
     }
 
     // Non-idempotent methods (POST, PATCH) cannot be safely retried on
@@ -275,7 +355,7 @@ export async function fetchWithResilience(
             `Graph ${method} ${response.status}: not retried (non-idempotent method, side-effect may have landed)`
           );
         }
-        return response;
+        return trackBody(response, controller.signal, finishAttempt);
       }
       if (!retryAllowedByMethod && attempt === 0) {
         logger.warn(
@@ -307,18 +387,18 @@ export async function fetchWithResilience(
       `Graph retry ${attempt + 1}/${config.maxRetries} after ${reason} — sleeping ${delayMs} ms`
     );
 
-    // Pre-emptively drain the body so we don't leak the underlying socket
-    if (response !== null) {
-      try {
-        await response.arrayBuffer();
-      } catch {
-        // Best-effort cleanup
-      }
-    }
+    // Drop the discarded body without waiting for its bytes or its cancellation hook.
+    void response?.body?.cancel().catch(() => undefined);
+    finishAttempt();
 
     breaker.recordFailure();
     attempt += 1;
-    await sleep(delayMs);
+    try {
+      await sleep(delayMs, callerSignal);
+    } catch (err) {
+      callerSignal?.throwIfAborted();
+      throw err;
+    }
   }
 }
 

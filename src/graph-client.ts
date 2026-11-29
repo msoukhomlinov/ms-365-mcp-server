@@ -8,6 +8,7 @@ import { getRequestTokens } from './request-context.js';
 import {
   fetchWithResilience,
   getSharedBreaker,
+  graphResponseBody,
   loadResilienceConfig,
 } from './lib/graph-resilience.js';
 import { applyBatchContentType } from './lib/batch-content-type.js';
@@ -275,17 +276,18 @@ export function getBlobMaxBytes(): number {
  * so an oversized file is never held in memory.
  */
 async function readBody(response: Response, maxBytes?: number): Promise<Buffer> {
-  if (maxBytes === undefined) return Buffer.from(await response.arrayBuffer());
+  const payload = graphResponseBody(response);
+  if (maxBytes === undefined) return Buffer.from(await payload.arrayBuffer());
   const tooLarge = () =>
     new Error(`The file is larger than the download limit of ${maxBytes} bytes.`);
   const declared = Number(response.headers?.get?.('content-length'));
   if (declared > maxBytes) {
-    await response.body?.cancel();
+    await payload.body?.cancel();
     throw tooLarge();
   }
   const chunks: Uint8Array[] = [];
   let total = 0;
-  const reader = response.body?.getReader();
+  const reader = payload.body?.getReader();
   while (reader) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -472,7 +474,7 @@ class GraphClient {
    * copy of the auth path.
    *
    * The caller owns the body from here and MUST consume or cancel it -- an
-   * abandoned stream holds a socket open until the agent times out.
+   * abandoned stream holds a socket open until the Graph attempt deadline.
    */
   async downloadStream(
     endpoint: string,
@@ -492,7 +494,7 @@ class GraphClient {
 
     const response = await this.performRequest(endpoint, accessToken, options);
     if (response.status === 403) {
-      const errorText = await response.text();
+      const errorText = await graphResponseBody(response).text();
       if (errorText.includes('scope') || errorText.includes('permission')) {
         throw new Error(
           `Microsoft Graph API scope error: ${response.status} ${response.statusText} - ${errorText}. ${this.scopeErrorHint()}`
@@ -504,10 +506,11 @@ class GraphClient {
     }
     if (!response.ok) {
       throw new Error(
-        `Microsoft Graph API error: ${response.status} ${response.statusText} - ${await response.text()}`
+        `Microsoft Graph API error: ${response.status} ${response.statusText} - ${await graphResponseBody(response).text()}`
       );
     }
-    if (!response.body) {
+    const { body } = graphResponseBody(response);
+    if (!body) {
       throw new Error('Microsoft Graph returned an empty response body');
     }
 
@@ -523,7 +526,7 @@ class GraphClient {
     const decoded = response.headers.get('content-encoding') !== null;
     const declaredLength = !decoded && rawLength !== null && /^\d+$/.test(rawLength.trim());
     return {
-      body: response.body,
+      body,
       contentType: response.headers.get('content-type') || 'application/octet-stream',
       contentLength: declaredLength ? Number(rawLength) : null,
       contentDisposition: response.headers.get('content-disposition'),
@@ -553,11 +556,12 @@ class GraphClient {
       if (!response.ok) {
         throw await this.createGraphApiError(response);
       }
-      if (!response.body) {
+      const { body } = graphResponseBody(response);
+      if (!body) {
         throw new Error('Microsoft Graph returned an empty response body');
       }
 
-      await pipeline(response.body, fileHandle.createWriteStream());
+      await pipeline(body, fileHandle.createWriteStream());
       // Bytes are on disk now - a stat() hiccup past here must not delete them
       // (that also blocks a retry, since we never overwrite).
       completed = true;
@@ -599,7 +603,7 @@ class GraphClient {
   }
 
   private async createGraphApiError(response: Response): Promise<GraphApiError> {
-    return this.buildGraphApiError(response, await response.text());
+    return this.buildGraphApiError(response, await graphResponseBody(response).text());
   }
 
   // `note` names a retry in the message, so a failed fallback is not mistaken for the first call.
@@ -632,7 +636,7 @@ class GraphClient {
     fallback: AcceptFallback,
     response: Response
   ): Promise<Response> {
-    const errorText = await response.text();
+    const errorText = await graphResponseBody(response).text();
     if (
       !graphInnerErrorCodes(errorText).includes(fallback.innerErrorCode) ||
       options.headers?.['Accept']?.toLowerCase() === fallback.accept.toLowerCase()
@@ -650,7 +654,7 @@ class GraphClient {
     if (!retry.ok) {
       throw this.buildGraphApiError(
         retry,
-        await retry.text(),
+        await graphResponseBody(retry).text(),
         ` (after retrying with Accept: ${fallback.accept} on ${fallback.innerErrorCode})`
       );
     }

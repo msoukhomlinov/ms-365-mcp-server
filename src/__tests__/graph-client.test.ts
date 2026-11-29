@@ -12,7 +12,8 @@ vi.mock('../logger.js', () => ({
   },
 }));
 
-vi.mock('../lib/graph-resilience.js', () => ({
+vi.mock('../lib/graph-resilience.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/graph-resilience.js')>()),
   fetchWithResilience: vi.fn(),
   getSharedBreaker: vi.fn(() => ({})),
   loadResilienceConfig: vi.fn(() => ({})),
