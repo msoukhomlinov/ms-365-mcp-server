@@ -2901,7 +2901,11 @@ describe('graph-tools', () => {
 
   // ---- 9. download-bytes utility tool ----
   describe('download-bytes', () => {
-    it('routes a relative Graph path through graphRequest', async () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it('routes a relative Graph path with the default download cap and no blob envelope', async () => {
+      vi.stubEnv('MS365_MCP_BLOB_OUTPUT', undefined);
+      vi.stubEnv('MS365_MCP_BLOB_MAX_BYTES', undefined);
       mockEndpoints.length = 0;
       mockEndpointsJson = [];
 
@@ -2938,32 +2942,25 @@ describe('graph-tools', () => {
       expect(options.forceBinary).toBe(true);
       expect(options.rawResponse).toBe(true);
       expect(options.blobOutput).toBeUndefined();
-      expect(options.maxBytes).toBeUndefined();
+      expect(options.maxBytes).toBe(5 * 1024 * 1024);
     });
 
-    it('asks for a capped blob resource when blob output is on', async () => {
-      mockEndpoints.length = 0;
-      mockEndpointsJson = [];
-      process.env.MS365_MCP_BLOB_OUTPUT = 'true';
-      process.env.MS365_MCP_BLOB_MAX_BYTES = '1234';
-      try {
-        const graphClient = { graphRequest: vi.fn().mockResolvedValue({ content: [] }) };
-        const server = createMockServer();
-        const { registerGraphTools } = await loadModule();
-        registerGraphTools(server as any, graphClient as any);
+    it.each([false, true])('applies the configured cap with blob output %s', async (blobOutput) => {
+      vi.stubEnv('MS365_MCP_BLOB_OUTPUT', String(blobOutput));
+      vi.stubEnv('MS365_MCP_BLOB_MAX_BYTES', '1234');
+      const graphClient = createMockGraphClient();
+      const server = createMockServer();
+      const { registerGraphTools } = await loadModule();
+      registerGraphTools(server as any, graphClient as any);
 
-        await server.tools
-          .get('download-bytes')!
-          .handler({ target: '/me/messages/m1/attachments/a1/$value', fileName: 'drawing.pdf' });
+      await server.tools
+        .get('download-bytes')!
+        .handler({ target: '/me/messages/m1/attachments/a1/$value', fileName: 'drawing.pdf' });
 
-        const [, options] = graphClient.graphRequest.mock.calls[0];
-        expect(options.forceBinary).toBe(true);
-        expect(options.maxBytes).toBe(1234);
-        expect(options.blobOutput).toEqual({ fileName: 'drawing.pdf' });
-      } finally {
-        delete process.env.MS365_MCP_BLOB_OUTPUT;
-        delete process.env.MS365_MCP_BLOB_MAX_BYTES;
-      }
+      const [, options] = graphClient.graphRequest.mock.calls[0];
+      expect(options.forceBinary).toBe(true);
+      expect(options.maxBytes).toBe(1234);
+      expect(options.blobOutput).toEqual(blobOutput ? { fileName: 'drawing.pdf' } : undefined);
     });
 
     it('rejects absolute URLs (Graph paths only)', async () => {
@@ -2999,6 +2996,54 @@ describe('graph-tools', () => {
       const payload = JSON.parse(result.content[0].text);
       expect(payload.error).toMatch(/relative Microsoft Graph path/);
     });
+  });
+
+  describe('typed download limits', () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it.each([false, true])(
+      'caps typed downloads but not JSON tools (blob output %s)',
+      async (blobOutput) => {
+        vi.stubEnv('MS365_MCP_BLOB_OUTPUT', String(blobOutput));
+        vi.stubEnv('MS365_MCP_BLOB_MAX_BYTES', '4');
+        const mimePath = '/me/messages/{message-id}/$value';
+        mockEndpoints.push(
+          makeEndpoint(),
+          makeEndpoint({
+            path: mimePath,
+            alias: 'get-mail-message-mime',
+            parameters: [{ name: 'message-id', type: 'Path', schema: z.string() }],
+          })
+        );
+        mockEndpointsJson = [
+          makeConfig(),
+          makeConfig({
+            pathPattern: mimePath,
+            toolName: 'get-mail-message-mime',
+            blobOutput: true,
+            acceptType: 'text/plain',
+          }),
+        ];
+        const graphClient = createMockGraphClient();
+        const server = createMockServer();
+        const { registerGraphTools } = await loadModule();
+        registerGraphTools(server as any, graphClient as any);
+
+        await server.tools
+          .get('get-mail-message-mime')!
+          .handler({ 'message-id': 'm1', fileName: 'message.eml' });
+        await server.tools.get('test-tool')!.handler({});
+
+        const [[path, mimeOptions], [, jsonOptions]] = graphClient.graphRequest.mock.calls;
+        expect(path).toBe('/me/messages/m1/$value');
+        expect(mimeOptions.maxBytes).toBe(4);
+        expect(mimeOptions.forceBinary).toBe(blobOutput ? true : undefined);
+        expect(mimeOptions.blobOutput).toEqual(
+          blobOutput ? { fileName: 'message.eml' } : undefined
+        );
+        expect(jsonOptions.maxBytes).toBeUndefined();
+      }
+    );
   });
 
   // ---- 9a. download-bytes-to-file utility tool ----

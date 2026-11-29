@@ -50,14 +50,54 @@ describe('blob output', () => {
     expect(Buffer.from(item.resource.blob, 'base64').equals(pdf)).toBe(true);
   });
 
-  it('keeps the old base64 JSON when blob output is not asked for', async () => {
+  it.each([3, 4])('returns %s bytes unchanged as base64 JSON at or below the cap', async (size) => {
+    const bytes = pdf.subarray(0, size);
     fetchMock.mockResolvedValue(
-      new Response(pdf, { headers: { 'content-type': 'application/pdf' } })
+      new Response(bytes, { headers: { 'content-type': 'application/pdf' } })
     );
-    const res = await client().graphRequest('/x/$value', { forceBinary: true });
+    const res = await client().graphRequest('/x/$value', { forceBinary: true, maxBytes: 4 });
+    expect(res.isError).toBeUndefined();
     expect(res.content).toHaveLength(1);
-    expect(JSON.parse(res.content[0].text).contentBytes).toBe(pdf.toString('base64'));
+    expect(JSON.parse(res.content[0].text)).toMatchObject({
+      encoding: 'base64',
+      contentLength: size,
+      contentBytes: bytes.toString('base64'),
+    });
   });
+
+  it.each([
+    { length: '5', expectedPulls: 0 },
+    { length: undefined, expectedPulls: 2 },
+  ])(
+    'cancels a capped base64 response with Content-Length $length',
+    async ({ length, expectedPulls }) => {
+      const cancel = vi.fn();
+      let pulls = 0;
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pulls++;
+            if (pulls === 3) controller.close();
+            else controller.enqueue(new Uint8Array(pulls === 1 ? 4 : 1));
+          },
+          cancel,
+        },
+        { highWaterMark: 0 }
+      );
+      fetchMock.mockResolvedValue(
+        new Response(body, length === undefined ? {} : { headers: { 'content-length': length } })
+      );
+      const res = await client().graphRequest('/x/$value', { forceBinary: true, maxBytes: 4 });
+      expect(pulls).toBe(expectedPulls);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(res.isError).toBe(true);
+      expect(res.content).toHaveLength(1);
+      expect(res.content[0].text).toContain('download limit of 4 bytes');
+      expect(res.content[0].text).toContain('get-download-url');
+      expect(res.content[0].text).toContain('download-bytes-to-file');
+      expect(res.content[0].text).not.toContain('contentBytes');
+    }
+  );
 
   it('refuses a body over the cap by Content-Length without reading it', async () => {
     fetchMock.mockResolvedValue(

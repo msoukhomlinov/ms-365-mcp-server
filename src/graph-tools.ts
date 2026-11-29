@@ -159,8 +159,8 @@ interface EndpointConfig {
   // fallback.innerErrorCode. Applies whenever acceptType is what goes out (unset, or
   // echoed by the caller); an explicit, different Accept turns it off.
   acceptFallback?: AcceptFallback;
-  // A file download. With MS365_MCP_BLOB_OUTPUT on, the tool answers a short JSON text block
-  // plus an MCP blob resource (capped by MS365_MCP_BLOB_MAX_BYTES); it takes an optional fileName.
+  // A file download capped by MS365_MCP_BLOB_MAX_BYTES. With MS365_MCP_BLOB_OUTPUT on,
+  // the tool answers a short JSON text block plus an MCP blob resource and takes an optional fileName.
   blobOutput?: boolean;
   readOnly?: boolean; // When true, allow this endpoint in read-only mode even if method is not GET
   presets?: string[]; // Presets this endpoint belongs to (mail, outlook, personal, ...)
@@ -2345,7 +2345,7 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
     method: 'GET',
     path: 'tool:download-bytes',
     description:
-      'Download binary content from Microsoft Graph and return it as base64. Single tool for any binary read: drive file content, mail attachment, profile photo, Teams hosted content, meeting recording. Returns { contentType, encoding: "base64", contentLength, contentBytes }. For large drive/SharePoint file content, prefer get-download-url, which returns a pre-authenticated URL to stream bytes out-of-band instead of base64 through the agent context. With --enable-attachment-urls in HTTP mode, also prefer get-download-url for document reads from authenticated byte endpoints. With the server\'s blob output on, the bytes come back as a file resource instead (capped by the server\'s download limit); pass fileName to name it.',
+      'Download binary content from Microsoft Graph and return it as base64. Single tool for any binary read: drive file content, mail attachment, profile photo, Teams hosted content, meeting recording. Returns { contentType, encoding: "base64", contentLength, contentBytes }. Both output modes enforce the server\'s download limit. Use download-bytes-to-file where available to stream larger files to disk. For large drive/SharePoint file content, prefer get-download-url, which returns a pre-authenticated URL to stream bytes out-of-band instead of base64 through the agent context. With --enable-attachment-urls in HTTP mode, also prefer get-download-url for document reads from authenticated byte endpoints. With the server\'s blob output on, the bytes come back as a file resource instead; pass fileName to name it.',
     readOnlyHint: true,
     openWorldHint: true,
     buildSchema: (ctx) => {
@@ -2426,18 +2426,10 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
         if (authManager && !authManager.isOAuthModeEnabled() && !getRequestTokens()) {
           accountAccessToken = await authManager.getTokenForAccount(accountParam);
         }
-        // This tool's contract is the bytes, base64-encoded, whatever Graph says the
-        // type is. forceBinary makes the client read the body with arrayBuffer() for
-        // every Content-Type; without it only the isBinaryContentType allowlist is
-        // read raw, and an application/msword or application/rtf attachment is
-        // decoded as UTF-8 text with every invalid sequence replaced by U+FFFD —
-        // unrecoverable. rawResponse is kept for the JSON-body case (issue #546) but
-        // is not reached while forceBinary is set.
-        // With blob output on, the same bytes come back as a file resource, capped like
-        // the typed file tools.
+        // Keep bytes verbatim regardless of Content-Type. Blob output changes the
+        // envelope only; both modes use the configured buffered download limit.
         const blob = isBlobOutputEnabled()
           ? {
-              maxBytes: getBlobMaxBytes(),
               blobOutput: {
                 fileName: typeof params.fileName === 'string' ? params.fileName : undefined,
               },
@@ -2447,6 +2439,7 @@ export const UTILITY_TOOLS: readonly UtilityTool[] = [
           accessToken: accountAccessToken,
           rawResponse: true,
           forceBinary: true,
+          maxBytes: getBlobMaxBytes(),
           ...blob,
           ...(accept ? { headers: { Accept: accept } } : {}),
         });
@@ -3773,12 +3766,14 @@ async function executeGraphTool(
       body = built.body;
     }
 
-    if (config?.blobOutput && isBlobOutputEnabled()) {
-      options.forceBinary = true;
+    if (config?.blobOutput) {
       options.maxBytes = getBlobMaxBytes();
-      options.blobOutput = {
-        fileName: typeof params.fileName === 'string' ? params.fileName : undefined,
-      };
+      if (isBlobOutputEnabled()) {
+        options.forceBinary = true;
+        options.blobOutput = {
+          fileName: typeof params.fileName === 'string' ? params.fileName : undefined,
+        };
+      }
     }
 
     // Route beta-flagged endpoints to the /beta surface; everything else stays on v1.0.

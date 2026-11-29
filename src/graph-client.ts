@@ -256,7 +256,7 @@ function extractBatchMetadata(data: unknown): Partial<GraphResponseMetadata> {
   };
 }
 
-/** Default cap for a blob download: base64 and framing of 5 MiB stay under an 8 MiB transport. */
+/** Default cap for a buffered download: base64 and framing of 5 MiB stay under an 8 MiB transport. */
 export const DEFAULT_BLOB_MAX_BYTES = 5 * 1024 * 1024;
 
 /** Whether file tools answer a blob resource (MS365_MCP_BLOB_OUTPUT=1|true). */
@@ -264,7 +264,7 @@ export function isBlobOutputEnabled(): boolean {
   return /^(1|true)$/i.test(process.env.MS365_MCP_BLOB_OUTPUT ?? '');
 }
 
-/** Byte cap for blob downloads (MS365_MCP_BLOB_MAX_BYTES, default 5 MiB). */
+/** Byte cap for buffered download tools (MS365_MCP_BLOB_MAX_BYTES, default 5 MiB). */
 export function getBlobMaxBytes(): number {
   const n = Number(process.env.MS365_MCP_BLOB_MAX_BYTES);
   return Number.isInteger(n) && n > 0 ? n : DEFAULT_BLOB_MAX_BYTES;
@@ -277,7 +277,9 @@ export function getBlobMaxBytes(): number {
 async function readBody(response: Response, maxBytes?: number): Promise<Buffer> {
   if (maxBytes === undefined) return Buffer.from(await response.arrayBuffer());
   const tooLarge = () =>
-    new Error(`The file is larger than the download limit of ${maxBytes} bytes.`);
+    new Error(
+      `The file is larger than the download limit of ${maxBytes} bytes. Use get-download-url where supported, or download-bytes-to-file when available.`
+    );
   const declared = Number(response.headers?.get?.('content-length'));
   if (declared > maxBytes) {
     await response.body?.cancel();
