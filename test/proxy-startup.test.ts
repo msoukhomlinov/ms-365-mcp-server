@@ -16,6 +16,11 @@ const { parseArgs, loadTokenCache, assertExpectedAccountAvailable, initialize, s
 const proxy = { http: true, trustProxyAuth: true };
 const expectedUsername = 'work@example.com';
 
+// Startup tests never construct an MSAL client, including under --app-mode.
+vi.mock('@azure/msal-node', () => ({
+  ConfidentialClientApplication: vi.fn(),
+  ManagedIdentityApplication: vi.fn(),
+}));
 vi.mock('../src/load-env.js', () => ({ loadEnvFile: vi.fn() }));
 vi.mock('../src/cli.js', () => ({ parseArgs }));
 vi.mock('../src/auth.js', () => ({
