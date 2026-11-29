@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Mail draft preview</title>
+    <title>Mail draft</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -57,6 +57,11 @@
         border: 1px solid var(--color-border-tertiary, rgba(127, 127, 127, 0.25));
         border-radius: var(--border-radius-sm, 4px);
       }
+      #attachments,
+      #manual {
+        margin-top: 8px;
+        overflow-wrap: anywhere;
+      }
       .actions {
         display: flex;
         gap: 8px;
@@ -77,16 +82,15 @@
     </style>
   </head>
   <body>
-    <h1>Mail draft preview</h1>
+    <h1>Mail draft</h1>
     <p id="subject" hidden></p>
     <div id="fields" class="fields"></div>
+    <p id="body-label" hidden></p>
     <div id="body" hidden></div>
-    <p id="review" hidden>
-      Attachments, including inline attachments, are not shown here. Review the full draft and send
-      it in Outlook.
-    </p>
-    <p id="manual" hidden>Find the draft in Outlook in the mailbox where it was created.</p>
+    <div id="attachments" hidden></div>
+    <p id="manual" hidden></p>
     <div class="actions">
+      <button id="send" class="tool" type="button" hidden disabled>Send</button>
       <button id="open" class="tool" type="button" hidden>Open in Outlook</button>
     </div>
     <p id="status" role="status">Loading...</p>

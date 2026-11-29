@@ -789,22 +789,26 @@ same tool results as before, except with `excludeResponse` (see below).
 
 - **File browser**, for `list-folder-files`: open folders, go back through the folder
   path, load more items and open files in the browser.
-- **Mail draft preview**, for `create-draft-email`, the reply, reply-all and forward drafts,
-  and their shared mailbox versions: preview the subject, recipients (with addresses), and
-  plain-text body. The preview does not show or verify attachments, including inline
-  attachments, and does not send mail. Review the full draft and send it in Outlook.
+- **Mail draft**, for `create-draft-email`, reply, reply-all and forward drafts and their
+  shared mailbox versions: review the saved subject, recipient addresses, plain-text body,
+  and attachment inventory (including inline attachments). The view shows names and
+  available metadata, not attachment contents.
 
-The views get their data through the host and need no network access of their own. When the
-host can call `get-mail-message` (or `get-shared-mailbox-message` for a shared mailbox),
-the preview reads the saved draft. Otherwise it uses the creation result, which may omit
-fields. For HTML bodies (including with `MS365_MCP_BODY_FORMAT=html`), the view uses Graph's
-body preview instead of rendering HTML.
+The views call existing tools through the host and need no network access of their own.
+The mail view reads the saved draft and lists its attachments in the selected mailbox and
+account. It follows continuation pages when pagination is enabled. A missing field, body
+excerpt (including with `MS365_MCP_BODY_FORMAT=html`), or incomplete attachment inventory
+is not treated as empty. Complete review and in-app Send need the matching draft-read,
+attachment-list, and draft-send tools to be available.
 
-When the host supports opening links and Graph provides a supported Outlook web link, use
-**Open in Outlook**. Otherwise, find the draft in Outlook in the mailbox where it was
-created. Opening a shared mailbox link depends on Outlook access to that mailbox. This
-handoff does not guarantee that the draft stays unchanged after review. Direct mail tools
+The Send click supplies `confirm: true` only after re-reading the saved draft and its
+attachment inventory. If either changed, the view shows the new review and waits for
+another click. This is a freshness check, not an atomic conditional send. Direct mail tools
 and their confirmation requirements are unchanged.
+
+If the app cannot review the saved draft, use **Open in Outlook** when supported, or open
+Drafts in the mailbox named by the view. A shared mailbox link requires Outlook access to
+that mailbox. Manual Drafts instructions remain available while a read is pending.
 
 When the model passes `excludeResponse`, the tool's text answer is only `{"success":true}`,
 and the draft goes along as `structuredContent` for the view. The MCP Apps spec keeps
@@ -813,8 +817,8 @@ that read it, give it to the model as well.
 
 - It has no effect with `--toon`, since the views read JSON results.
 - With `--discovery`, only tools published directly with `--eager-tools` show a view. To
-  let the preview read the saved draft, also publish its read tool, e.g.
-  `--discovery --eager-tools create-draft-email,get-mail-message`.
+  review and send a saved draft, also publish its read, attachment list and Send tools, e.g.
+  `--discovery --eager-tools create-draft-email,get-mail-message,list-mail-attachments,send-draft-message`.
 
 ## CLI Options
 
@@ -886,7 +890,7 @@ When running as an MCP server, the following options can be used:
                   base64 JSON in a text block (see MS365_MCP_BLOB_OUTPUT below)
 --discovery       Dynamic tool discovery: loads tools on demand to reduce initial token usage (see "Dynamic Tool Discovery" above)
 --enable-mcp-apps (experimental) Show the interactive MCP Apps views, a OneDrive/SharePoint file browser
-                  and a mail draft preview, in hosts that support them (see "MCP Apps" above)
+                  and a mail draft review, in hosts that support them (see "MCP Apps" above)
 --public-url <url> Public base URL for OAuth when behind a reverse proxy (see Open WebUI section and docs/deployment.md)
 ```
 

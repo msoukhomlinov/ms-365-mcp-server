@@ -227,6 +227,7 @@ describe('mail draft view', () => {
   // stores it, HTML body and all
   const draft = {
     id: 'AAMkDraft=',
+    changeKey: 'revision-1',
     isDraft: true,
     subject: 'Quarterly numbers',
     toRecipients: [{ emailAddress: { name: 'Bob Builder', address: 'bob@example.com' } }],
@@ -259,13 +260,25 @@ describe('mail draft view', () => {
     mePage = await servedPage(
       'mail-draft',
       'create-reply-draft',
-      '^(create-reply-draft|get-mail-message|send-draft-message)$'
+      '^(create-reply-draft|get-mail-message|list-mail-attachments|send-draft-message)$'
     );
     draftsOnlyPage = await servedPage('mail-draft', 'create-draft-email', '^create-draft-email$');
   });
 
   const calls = (host: ViewHost) => host.requests('tools/call').map((m) => m.params);
   const names = (host: ViewHost) => calls(host).map((c) => c.name);
+
+  const inventoryResult = (items: unknown[]) => ({
+    ...text({ value: items }),
+    _meta: { result_has_more: false, result_count: items.length },
+  });
+
+  async function emptyInventory(host: ViewHost) {
+    if (host.request('tools/call')?.params.name === 'list-mail-attachments') {
+      host.answer('tools/call', inventoryResult([]));
+      await host.flush();
+    }
+  }
 
   /** Opens the view on a tool result, then answers its own read of the draft with current */
   async function open(
@@ -285,6 +298,7 @@ describe('mail draft view', () => {
     if (current !== null && calls(host).length > 0) {
       host.answer('tools/call', text(current));
       await host.flush();
+      await emptyInventory(host);
     }
     return host;
   }
@@ -297,6 +311,7 @@ describe('mail draft view', () => {
         arguments: { messageId: 'AAMkDraft=' },
         _meta: { progressToken: expect.any(Number) },
       },
+      expect.objectContaining({ name: 'list-mail-attachments' }),
     ]);
     expect(el(host, 'subject').textContent).toBe('Quarterly numbers');
     expect(el(host, 'fields').textContent).toBe(
@@ -306,9 +321,8 @@ describe('mail draft view', () => {
       'Hi Bob,\n\nSee <attached> & reply\n[https://example.com/logo.png]'
     );
     expect(el(host, 'status').textContent).toBe('');
-    expect(host.document.getElementById('send')).toBeNull();
-    expect(el(host, 'review').hidden).toBe(false);
-    expect(mePage).toMatch(/<title>Mail draft preview<\/title>/);
+    expect(el(host, 'send').disabled).toBe(false);
+    expect(el(host, 'attachments').textContent).toBe('Attachments: none');
     expect(el(host, 'open').hidden).toBe(false);
   });
 
@@ -317,6 +331,7 @@ describe('mail draft view', () => {
     expect(el(host, 'body').textContent).toBe('Hi Bob, See <attached> & reply');
     expect(el(host, 'status').textContent).toBe('Reading the draft...');
     expect(el(host, 'open').hidden).toBe(true);
+    expect(el(host, 'manual').hidden).toBe(false);
     host.answer('tools/call', text(read));
     await host.flush();
     expect(el(host, 'body').textContent).toBe(read.body.content);
@@ -351,7 +366,7 @@ describe('mail draft view', () => {
     host.answer('tools/call', text(read));
     await host.flush();
     expect(el(host, 'body').textContent).toBe(read.body.content);
-    expect(names(host)).toEqual(['get-mail-message']);
+    expect(names(host)).toEqual(['get-mail-message', 'list-mail-attachments']);
   });
 
   it('shows nothing it read for another message', async () => {
@@ -406,31 +421,56 @@ describe('mail draft view', () => {
     expect(el(host, 'fields').textContent).toBe('ToBoss moc.ssob <evil@example.net>');
   });
 
+  const inline = { id: 'inline', name: '<logo>.png', isInline: true };
+  const file = { id: 'file', name: 'summary.txt', isInline: false, size: 312 };
+
   it.each([
-    ['create-draft-email', 'get-mail-message', 'send-draft-message', {}],
+    ['create-draft-email', 'get-mail-message', 'list-mail-attachments', 'send-draft-message', ''],
     [
       'create-shared-mailbox-draft',
       'get-shared-mailbox-message',
+      'list-shared-mailbox-attachments',
       'send-shared-mailbox-draft',
-      { userId: 'shared@example.com' },
+      'shared@example.com',
     ],
   ] as const)(
-    'previews %s through the server and only asks the host to open the saved item',
-    async (create, get, send, mailbox) => {
-      const savedLink = read.webLink + '&exvsurl=1';
+    'reviews the complete paged inventory for %s and writes only once',
+    async (create, get, list, send, userId) => {
+      const mailbox = userId ? { userId } : {};
+      const scope = { ...mailbox, account: 'primary@example.com', messageId: draft.id };
+      const root = userId ? '/users/shared%40example.com' : '/me';
+      const path = root + '/messages/' + draft.id;
+      const continuation =
+        'https://graph.microsoft.com/v1.0' + path + '/attachments?$skiptoken=page2';
+      // A deliberately duplicated contents field in the adapter response must never reach the host.
+      const page1 = {
+        value: [{ ...inline, contentBytes: 'not-for-the-view' }],
+        '@odata.nextLink': continuation,
+      };
       const graphRequest = vi
         .fn()
         .mockResolvedValueOnce(text(draft))
-        .mockResolvedValueOnce(text({ ...read, webLink: savedLink }));
+        .mockResolvedValueOnce(text(read))
+        .mockResolvedValueOnce(text(page1))
+        .mockResolvedValueOnce(text({ value: [file] }))
+        .mockResolvedValueOnce(text(read))
+        // On recheck Graph returns both items in the opposite order in one page.
+        .mockResolvedValueOnce(text({ value: [file, inline] }))
+        .mockResolvedValueOnce(text({ success: true }));
       const { client, page } = await connectPage(
         'mail-draft',
         create,
-        `^(${create}|${get}|${send})$`,
-        { orgMode: true },
-        { graphRequest } as unknown as GraphClient
+        `^(${create}|${get}|${list}|${send})$`,
+        { orgMode: true, multiAccount: true },
+        { graphRequest, serialize: JSON.stringify } as unknown as GraphClient
       );
       try {
-        const args = { ...mailbox, body: { subject: draft.subject }, excludeResponse: true };
+        const args = {
+          ...mailbox,
+          account: scope.account,
+          body: { subject: draft.subject },
+          excludeResponse: true,
+        };
         const created = await client.callTool({ name: create, arguments: args });
         expect(created.structuredContent).toEqual(draft);
         const host = runPage(page);
@@ -439,45 +479,181 @@ describe('mail draft view', () => {
         host.notify('ui/notifications/tool-input', { arguments: args });
         host.notify('ui/notifications/tool-result', created);
         await host.flush();
-        const call = host.request('tools/call')!.params;
-        expect(call).toMatchObject({ name: get, arguments: { messageId: draft.id, ...mailbox } });
-        host.answer('tools/call', await client.callTool(call));
+        expect(el(host, 'manual').textContent).toContain(userId || scope.account);
+        expect(el(host, 'manual').hidden).toBe(false);
+        async function answer(name: string, extra = {}) {
+          const params = host.request('tools/call')!.params;
+          expect(params.name).toBe(name);
+          expect(params.arguments).toEqual({ ...scope, ...extra });
+          const result = await client.callTool(params);
+          expect(JSON.stringify(result)).not.toContain('contentBytes');
+          host.answer('tools/call', result);
+          await host.flush();
+        }
+        const select = 'id,name,isInline,contentType,size,lastModifiedDateTime'.split(',');
+        await answer(get);
+        expect(el(host, 'send').disabled).toBe(true);
+        expect(el(host, 'open').hidden).toBe(false);
+        await answer(list, { select, fetchAllPages: true });
+        expect(el(host, 'attachments').textContent).toContain('<logo>.png (inline)');
+        expect(el(host, 'attachments').textContent).toContain(
+          'summary.txt (not inline, 312 bytes)'
+        );
+        expect(el(host, 'send').disabled).toBe(false);
+        for (const [endpoint] of graphRequest.mock.calls.slice(2, 4)) {
+          expect(endpoint).toContain(path + '/attachments?');
+          expect(
+            new URL('https://graph.microsoft.com' + endpoint).searchParams.get('$select')
+          ).toBe(select.join(','));
+        }
+        el(host, 'send').click();
+        el(host, 'send').click();
         await host.flush();
-        expect(el(host, 'body').textContent).toBe(read.body.content);
-        expect(host.document.getElementById('send')).toBeNull();
-        el(host, 'open').click();
-        expect(host.request('ui/open-link')!.params).toEqual({ url: savedLink });
-        host.answer('ui/open-link', {});
-        await host.flush();
-        expect(names(host)).toEqual([get]);
-        expect(graphRequest).toHaveBeenCalledTimes(2);
-        expect(host.requests('ui/update-model-context')).toEqual([]);
-        expect(el(host, 'status').textContent).toBe('');
-        expect(el(host, 'review').hidden).toBe(false);
+        await answer(get);
+        await answer(list, { select, fetchAllPages: true });
+        await answer(send, { confirm: true });
+        el(host, 'send').click();
+        expect(names(host)).toEqual([get, list, get, list, send]);
+        expect(graphRequest).toHaveBeenCalledTimes(7);
+        expect(graphRequest.mock.calls.at(-1)?.[0]).toBe(path + '/send');
+        expect(el(host, 'status').textContent).toBe('Sent.');
       } finally {
         await client.close();
       }
     }
   );
 
-  it.each([true, false, undefined])(
-    'does not claim to enumerate attachments (hasAttachments=%s)',
-    async (hasAttachments) => {
-      const host = await open(mePage, draft, undefined, everything, { ...read, hasAttachments });
-      expect(el(host, 'fields').textContent).not.toContain('Attachments');
-      expect(el(host, 'review').hidden).toBe(false);
-      // FakeDocument does not populate static markup text.
-      expect(mePage).toMatch(
-        /<p id="review" hidden>\s*Attachments, including inline attachments, are not shown here\.\s+Review the full draft and send\s+it in Outlook\./
+  it.each([
+    ['MS365_MCP_MAX_PAGES', '1', true],
+    ['MS365_MCP_ALLOW_PAGINATION', 'false', false],
+  ] as const)(
+    'keeps Send disabled when %s leaves a real continuation outstanding',
+    async (env, value, paging) => {
+      vi.stubEnv(env, value);
+      const graphRequest = vi
+        .fn()
+        .mockResolvedValueOnce(text(read))
+        .mockResolvedValueOnce({
+          ...text({
+            value: [inline],
+            '@odata.nextLink':
+              'https://graph.microsoft.com/v1.0/me/messages/AAMkDraft=/attachments?$skiptoken=page2',
+          }),
+          _meta: { result_count: 1, result_has_more: true },
+        });
+      const { client, page } = await connectPage(
+        'mail-draft',
+        'create-reply-draft',
+        '^(create-reply-draft|get-mail-message|list-mail-attachments|send-draft-message)$',
+        {},
+        { graphRequest, serialize: JSON.stringify } as unknown as GraphClient
       );
+      try {
+        const host = await open(page, draft, {}, everything, null);
+        host.answer('tools/call', await client.callTool(host.request('tools/call')!.params));
+        await host.flush();
+        const list = host.request('tools/call')!.params;
+        expect(list.arguments.fetchAllPages).toBe(paging ? true : undefined);
+        const reply = await client.callTool(list);
+        expect(reply._meta?.result_has_more).toBe(true);
+        host.answer('tools/call', reply);
+        await host.flush();
+        expect(el(host, 'attachments').textContent).toBe('Attachment inventory incomplete.');
+        expect(el(host, 'send').disabled).toBe(true);
+        expect(el(host, 'open').hidden).toBe(false);
+        el(host, 'send').click();
+        expect(graphRequest).toHaveBeenCalledTimes(2);
+        expect(names(host)).toEqual(['get-mail-message', 'list-mail-attachments']);
+      } finally {
+        await client.close();
+        vi.unstubAllEnvs();
+      }
     }
   );
+
+  it.each(['revision', 'inventory', 'recipient'])(
+    'requires a new click when the saved %s changes',
+    async (change) => {
+      const host = await open(mePage);
+      const current =
+        change === 'revision'
+          ? { ...read, changeKey: 'revision-2' }
+          : change === 'recipient'
+            ? { ...read, bccRecipients: [{ emailAddress: { address: 'other@example.com' } }] }
+            : read;
+      const items = change === 'inventory' ? [inline] : [];
+      const recheck = async () => {
+        el(host, 'send').click();
+        host.answer('tools/call', text(current));
+        await host.flush();
+        host.answer('tools/call', inventoryResult(items));
+        await host.flush();
+      };
+      await recheck();
+      expect(names(host)).not.toContain('send-draft-message');
+      expect(el(host, 'status').textContent).toContain('press Send again');
+      await recheck();
+      expect(names(host).filter((name) => name === 'send-draft-message')).toHaveLength(1);
+      host.answer('tools/call', text({ success: true }));
+      await host.flush();
+    }
+  );
+
+  it.each([
+    text({}),
+    text({ value: [] }),
+    { ...inventoryResult([]), _meta: { result_has_more: true, result_count: 0 } },
+    {
+      ...text({ value: [], '@odata.nextLink': 'https://graph.microsoft.com/next' }),
+      _meta: { result_has_more: false, result_count: 0 },
+    },
+    { ...text({ value: [], truncated: true }), _meta: { result_has_more: false, result_count: 0 } },
+    inventoryResult([{ id: 'missing-inline', name: 'file' }]),
+    { ...text({ error: 'Permission denied' }), isError: true },
+  ])('does not send after an unavailable or incomplete recheck (%#)', async (reply) => {
+    const host = await open(mePage);
+    expect(el(host, 'attachments').textContent).toBe('Attachments: none');
+    el(host, 'send').click();
+    host.answer('tools/call', text(read));
+    await host.flush();
+    host.answer('tools/call', reply);
+    await host.flush();
+    expect(el(host, 'attachments').textContent).toMatch(/inventory (unavailable|incomplete)/);
+    expect(el(host, 'send').disabled).toBe(true);
+    el(host, 'send').click();
+    expect(names(host)).toEqual([
+      'get-mail-message',
+      'list-mail-attachments',
+      'get-mail-message',
+      'list-mail-attachments',
+    ]);
+    expect(el(host, 'open').hidden).toBe(false);
+  });
+
+  it('distinguishes a missing subject, recipients, and full body from empty fields when it cannot read', async () => {
+    const host = await open(draftsOnlyPage, { id: draft.id, toRecipients: [], bodyPreview: 'Hi' });
+    expect(el(host, 'subject').textContent).toBe('Subject unavailable');
+    expect(el(host, 'fields').textContent).toContain('ToNobody yetCcUnavailableBccUnavailable');
+    expect(el(host, 'body-label').textContent).toContain('Body excerpt');
+    expect(el(host, 'attachments').textContent).toBe('Attachment inventory unavailable.');
+    expect(el(host, 'manual').hidden).toBe(false);
+  });
+
+  it('does not guess the account when origin arguments were not delivered', async () => {
+    const host = runPage(mePage);
+    host.initialize(everything);
+    await host.flush();
+    host.notify('ui/notifications/tool-result', text(draft));
+    await host.flush();
+    expect(calls(host)).toEqual([]);
+    expect(el(host, 'send').disabled).toBe(true);
+  });
 
   it('does not label a non-draft as sent or offer to open its stale link', async () => {
     const host = await open(mePage, draft, undefined, everything, { ...read, isDraft: false });
     expect(el(host, 'status').textContent).toBe('This message is no longer a draft.');
     expect(el(host, 'open').hidden).toBe(true);
-    expect(el(host, 'review').hidden).toBe(true);
+    expect(el(host, 'attachments').hidden).toBe(true);
     expect(el(host, 'body').hidden).toBe(true);
   });
 
@@ -571,7 +747,7 @@ describe('mail draft view', () => {
     expect(el(host, 'status').textContent).toBe('Could not open the draft in Outlook.');
     expect(el(host, 'manual').hidden).toBe(false);
     expect(el(host, 'open').hidden).toBe(true);
-    expect(names(host)).toEqual(['get-mail-message']);
+    expect(names(host)).toEqual(['get-mail-message', 'list-mail-attachments']);
   });
 });
 
