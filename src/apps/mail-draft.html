@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Mail draft</title>
+    <title>Mail draft preview</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -28,10 +28,6 @@
         color: inherit;
         border-radius: var(--border-radius-sm, 4px);
         cursor: pointer;
-      }
-      button:disabled {
-        opacity: 0.5;
-        cursor: default;
       }
       h1 {
         margin: 0 0 8px;
@@ -66,13 +62,6 @@
         gap: 8px;
         margin-top: 8px;
       }
-      .primary {
-        border: 1px solid transparent;
-        background: var(--color-text-primary, CanvasText);
-        color: var(--color-background-primary, Canvas);
-        padding: 4px 16px;
-        font-weight: var(--font-weight-semibold, 600);
-      }
       .tool {
         border: 1px solid var(--color-border-secondary, rgba(127, 127, 127, 0.4));
         background: none;
@@ -88,11 +77,16 @@
     </style>
   </head>
   <body>
-    <h1 id="subject">Mail draft</h1>
+    <h1>Mail draft preview</h1>
+    <p id="subject" hidden></p>
     <div id="fields" class="fields"></div>
     <div id="body" hidden></div>
+    <p id="review" hidden>
+      Attachments, including inline attachments, are not shown here. Review the full draft and send
+      it in Outlook.
+    </p>
+    <p id="manual" hidden>Find the draft in Outlook in the mailbox where it was created.</p>
     <div class="actions">
-      <button id="send" class="primary" type="button" hidden>Send</button>
       <button id="open" class="tool" type="button" hidden>Open in Outlook</button>
     </div>
     <p id="status" role="status">Loading...</p>
@@ -100,10 +94,10 @@
       __MCP_APP_CONFIG__
     </script>
     <script>
-      __MCP_APP_BRIDGE__
+      __MCP_APP_BRIDGE__;
     </script>
     <script>
-      __MCP_APP_SCRIPT__
+      __MCP_APP_SCRIPT__;
     </script>
   </body>
 </html>

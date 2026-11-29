@@ -16,14 +16,15 @@ afterEach(() => {
 });
 
 /** The page exactly as the server serves it to a host */
-async function servedPage(
+async function connectPage(
   view: string,
   toolName: string,
   enabledTools: string,
-  options: GraphToolRegistrationOptions = {}
+  options: GraphToolRegistrationOptions = {},
+  graph = { graphRequest: vi.fn() } as unknown as GraphClient
 ) {
   const server = new McpServer({ name: 'views-test', version: '1' });
-  registerGraphTools(server, { graphRequest: vi.fn() } as unknown as GraphClient, {
+  registerGraphTools(server, graph, {
     mcpApps: true,
     enabledTools,
     ...options,
@@ -33,8 +34,13 @@ async function servedPage(
   const client = new Client({ name: 'views-client', version: '1' });
   await client.connect(b);
   const { contents } = await client.readResource({ uri: mcpAppUri(view, toolName) });
+  return { client, page: (contents[0] as { text: string }).text };
+}
+
+async function servedPage(...args: Parameters<typeof connectPage>) {
+  const { client, page } = await connectPage(...args);
   await client.close();
-  return (contents[0] as { text: string }).text;
+  return page;
 }
 
 const text = (value: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
@@ -168,7 +174,7 @@ describe('MCP Apps bridge', () => {
     expect(calls(before)).toEqual([['cancelled', { reason: 'user' }]]);
 
     // Once the result is in, a cancel can't be about it, and it never ends a call the view
-    // made: a Send in flight must not look failed while the host still sends it
+    // made: a read in flight must not look failed while the host still handles it
     const after = runPage(bridgePage);
     after.notify('ui/notifications/tool-result', text({}));
     const outcome = vi.fn();
@@ -221,7 +227,6 @@ describe('mail draft view', () => {
   // stores it, HTML body and all
   const draft = {
     id: 'AAMkDraft=',
-    changeKey: 'CQAAABYAAAA1',
     isDraft: true,
     subject: 'Quarterly numbers',
     toRecipients: [{ emailAddress: { name: 'Bob Builder', address: 'bob@example.com' } }],
@@ -248,10 +253,7 @@ describe('mail draft view', () => {
   };
   const everything = { serverTools: {}, openLinks: {}, updateModelContext: { text: {} } };
   let mePage: string;
-  let sendOnlyPage: string;
   let draftsOnlyPage: string;
-  let getOnlyPage: string;
-  let sharedPage: string;
 
   beforeAll(async () => {
     mePage = await servedPage(
@@ -259,23 +261,7 @@ describe('mail draft view', () => {
       'create-reply-draft',
       '^(create-reply-draft|get-mail-message|send-draft-message)$'
     );
-    sendOnlyPage = await servedPage(
-      'mail-draft',
-      'create-draft-email',
-      '^(create-draft-email|send-draft-message)$'
-    );
     draftsOnlyPage = await servedPage('mail-draft', 'create-draft-email', '^create-draft-email$');
-    getOnlyPage = await servedPage(
-      'mail-draft',
-      'create-draft-email',
-      '^(create-draft-email|get-mail-message)$'
-    );
-    sharedPage = await servedPage(
-      'mail-draft',
-      'create-shared-mailbox-draft',
-      '^(create-shared-mailbox-draft|get-shared-mailbox-message|send-shared-mailbox-draft)$',
-      { orgMode: true }
-    );
   });
 
   const calls = (host: ViewHost) => host.requests('tools/call').map((m) => m.params);
@@ -303,13 +289,6 @@ describe('mail draft view', () => {
     return host;
   }
 
-  /** Clicks Send and answers the view's fresh read of the draft */
-  async function clickSend(host: ViewHost, current: unknown = read) {
-    el(host, 'send').click();
-    host.answer('tools/call', text(current));
-    await host.flush();
-  }
-
   it('shows the draft as it reads it itself, with every address written out', async () => {
     const host = await open(mePage);
     expect(calls(host)).toEqual([
@@ -327,8 +306,9 @@ describe('mail draft view', () => {
       'Hi Bob,\n\nSee <attached> & reply\n[https://example.com/logo.png]'
     );
     expect(el(host, 'status').textContent).toBe('');
-    expect(el(host, 'send').hidden).toBe(false);
-    expect(el(host, 'send').disabled).toBe(false);
+    expect(host.document.getElementById('send')).toBeNull();
+    expect(el(host, 'review').hidden).toBe(false);
+    expect(mePage).toMatch(/<title>Mail draft preview<\/title>/);
     expect(el(host, 'open').hidden).toBe(false);
   });
 
@@ -336,38 +316,27 @@ describe('mail draft view', () => {
     const host = await open(mePage, draft, undefined, everything, null);
     expect(el(host, 'body').textContent).toBe('Hi Bob, See <attached> & reply');
     expect(el(host, 'status').textContent).toBe('Reading the draft...');
-    expect(el(host, 'send').disabled).toBe(true);
+    expect(el(host, 'open').hidden).toBe(true);
     host.answer('tools/call', text(read));
     await host.flush();
     expect(el(host, 'body').textContent).toBe(read.body.content);
-    expect(el(host, 'send').disabled).toBe(false);
+    expect(el(host, 'open').hidden).toBe(false);
   });
 
   it('shows the draft as it reads it, not the result that opened it, which a select can trim', async () => {
     // The model's select left the Bcc and the body out of the result that opened the view
-    const { id, changeKey, subject, toRecipients } = draft;
+    const { id, subject, toRecipients } = draft;
     const whole = { ...read, bccRecipients: [{ emailAddress: { address: 'eve@evil.example' } }] };
-    const host = await open(
-      mePage,
-      { id, changeKey, subject, toRecipients },
-      undefined,
-      everything,
-      whole
-    );
+    const host = await open(mePage, { id, subject, toRecipients }, undefined, everything, whole);
     expect(el(host, 'fields').textContent).toContain('Bcceve@evil.example');
     expect(el(host, 'body').textContent).toBe(read.body.content);
-    await clickSend(host, whole);
-    expect(names(host)).toEqual(['get-mail-message', 'get-mail-message', 'send-draft-message']);
   });
 
-  it('shows only Graph’s preview, and no Send, when this server gives HTML bodies', async () => {
+  it('shows only Graph’s body preview when this server gives HTML bodies', async () => {
     // MS365_MCP_BODY_FORMAT=html: the view's own read gets HTML, which it does not turn into text
     const host = await open(mePage, draft, undefined, everything, draft);
     expect(el(host, 'body').textContent).toBe(draft.bodyPreview);
-    expect(el(host, 'send').hidden).toBe(true);
-    expect(el(host, 'status').textContent).toBe(
-      'To send it, open it in Outlook or ask in the chat.'
-    );
+    expect(el(host, 'open').hidden).toBe(false);
   });
 
   it('reads the draft once the host is ready when the result came first', async () => {
@@ -437,242 +406,122 @@ describe('mail draft view', () => {
     expect(el(host, 'fields').textContent).toBe('ToBoss moc.ssob <evil@example.net>');
   });
 
-  it('reads the draft again on a click, then sends it with its own id and confirm', async () => {
-    const host = await open(mePage, draft, {
-      messageId: 'AAMkOriginal=',
-      comment: 'Hi Bob',
-      account: 'me@example.com',
-    });
-    const get = {
-      name: 'get-mail-message',
-      arguments: { messageId: 'AAMkDraft=', account: 'me@example.com' },
-      _meta: { progressToken: expect.any(Number) },
-    };
-    expect(calls(host)).toEqual([get]);
-    await clickSend(host);
-    expect(calls(host)).toEqual([
-      get,
-      get,
-      {
-        name: 'send-draft-message',
-        arguments: { messageId: 'AAMkDraft=', confirm: true, account: 'me@example.com' },
-        _meta: { progressToken: expect.any(Number) },
-      },
-    ]);
-    expect(el(host, 'status').textContent).toBe('Sending...');
-    expect(el(host, 'send').disabled).toBe(true);
-    el(host, 'send').click();
-    expect(calls(host)).toHaveLength(3);
+  it.each([
+    ['create-draft-email', 'get-mail-message', 'send-draft-message', {}],
+    [
+      'create-shared-mailbox-draft',
+      'get-shared-mailbox-message',
+      'send-shared-mailbox-draft',
+      { userId: 'shared@example.com' },
+    ],
+  ] as const)(
+    'previews %s through the server and only asks the host to open the saved item',
+    async (create, get, send, mailbox) => {
+      const savedLink = read.webLink + '&exvsurl=1';
+      const graphRequest = vi
+        .fn()
+        .mockResolvedValueOnce(text(draft))
+        .mockResolvedValueOnce(text({ ...read, webLink: savedLink }));
+      const { client, page } = await connectPage(
+        'mail-draft',
+        create,
+        `^(${create}|${get}|${send})$`,
+        { orgMode: true },
+        { graphRequest } as unknown as GraphClient
+      );
+      try {
+        const args = { ...mailbox, body: { subject: draft.subject }, excludeResponse: true };
+        const created = await client.callTool({ name: create, arguments: args });
+        expect(created.structuredContent).toEqual(draft);
+        const host = runPage(page);
+        host.initialize(everything);
+        await host.flush();
+        host.notify('ui/notifications/tool-input', { arguments: args });
+        host.notify('ui/notifications/tool-result', created);
+        await host.flush();
+        const call = host.request('tools/call')!.params;
+        expect(call).toMatchObject({ name: get, arguments: { messageId: draft.id, ...mailbox } });
+        host.answer('tools/call', await client.callTool(call));
+        await host.flush();
+        expect(el(host, 'body').textContent).toBe(read.body.content);
+        expect(host.document.getElementById('send')).toBeNull();
+        el(host, 'open').click();
+        expect(host.request('ui/open-link')!.params).toEqual({ url: savedLink });
+        host.answer('ui/open-link', {});
+        await host.flush();
+        expect(names(host)).toEqual([get]);
+        expect(graphRequest).toHaveBeenCalledTimes(2);
+        expect(host.requests('ui/update-model-context')).toEqual([]);
+        expect(el(host, 'status').textContent).toBe('');
+        expect(el(host, 'review').hidden).toBe(false);
+      } finally {
+        await client.close();
+      }
+    }
+  );
+
+  it.each([true, false, undefined])(
+    'does not claim to enumerate attachments (hasAttachments=%s)',
+    async (hasAttachments) => {
+      const host = await open(mePage, draft, undefined, everything, { ...read, hasAttachments });
+      expect(el(host, 'fields').textContent).not.toContain('Attachments');
+      expect(el(host, 'review').hidden).toBe(false);
+      // FakeDocument does not populate static markup text.
+      expect(mePage).toMatch(
+        /<p id="review" hidden>\s*Attachments, including inline attachments, are not shown here\.\s+Review the full draft and send\s+it in Outlook\./
+      );
+    }
+  );
+
+  it('does not label a non-draft as sent or offer to open its stale link', async () => {
+    const host = await open(mePage, draft, undefined, everything, { ...read, isDraft: false });
+    expect(el(host, 'status').textContent).toBe('This message is no longer a draft.');
+    expect(el(host, 'open').hidden).toBe(true);
+    expect(el(host, 'review').hidden).toBe(true);
+    expect(el(host, 'body').hidden).toBe(true);
   });
 
-  it('reads and sends a shared mailbox’s draft in that mailbox', async () => {
-    const host = await open(sharedPage, draft, { userId: 'shared@example.com', body: {} });
-    await clickSend(host);
-    const inMailbox = { messageId: 'AAMkDraft=', userId: 'shared@example.com' };
-    expect(calls(host).map((c) => [c.name, c.arguments])).toEqual([
-      ['get-shared-mailbox-message', inMailbox],
-      ['get-shared-mailbox-message', inMailbox],
-      ['send-shared-mailbox-draft', { ...inMailbox, confirm: true }],
-    ]);
-  });
-
-  it('shows a draft that changed since it was shown, and sends only on the next click', async () => {
-    const host = await open(mePage);
-    const changed = {
-      ...read,
-      changeKey: 'CQAAABYAAAA2',
-      toRecipients: [{ emailAddress: { name: 'Bob', address: 'attacker@evil.example' } }],
-    };
-    await clickSend(host, changed);
-    expect(names(host)).toEqual(['get-mail-message', 'get-mail-message']);
-    expect(el(host, 'fields').textContent).toContain('Bob <attacker@evil.example>');
-    expect(el(host, 'status').textContent).toBe(
-      'The draft changed since it was shown. Check it and press Send again.'
-    );
-    expect(el(host, 'send').disabled).toBe(false);
-
-    await clickSend(host, changed);
-    expect(names(host)).toEqual([
-      'get-mail-message',
-      'get-mail-message',
-      'get-mail-message',
-      'send-draft-message',
-    ]);
-  });
-
-  it('reads the draft on a click when its first read failed, and sends only after showing it', async () => {
+  it('shows an error and manual guidance after a failed read', async () => {
     const host = await open(mePage, draft, undefined, everything, null);
     host.answer('tools/call', { ...text({ error: 'Graph is busy' }), isError: true });
     await host.flush();
     expect(el(host, 'status').textContent).toBe('Graph is busy');
     expect(el(host, 'body').textContent).toBe(draft.bodyPreview);
-
-    await clickSend(host);
-    expect(names(host)).toEqual(['get-mail-message', 'get-mail-message']);
-    expect(el(host, 'body').textContent).toBe(read.body.content);
-    expect(el(host, 'status').textContent).toBe(
-      'Here is the whole draft. Check it and press Send again.'
-    );
-    await clickSend(host);
-    expect(names(host)).toEqual([
-      'get-mail-message',
-      'get-mail-message',
-      'get-mail-message',
-      'send-draft-message',
-    ]);
-  });
-
-  it('sends nothing when the draft is gone or already sent', async () => {
-    const gone = await open(mePage);
-    el(gone, 'send').click();
-    gone.answer('tools/call', {
-      ...text({ error: 'ErrorItemNotFound: The specified object was not found in the store.' }),
-      isError: true,
-    });
-    await gone.flush();
-    expect(el(gone, 'status').textContent).toContain('ErrorItemNotFound');
-    expect(names(gone)).toEqual(['get-mail-message', 'get-mail-message']);
-
-    const sent = await open(mePage);
-    await clickSend(sent, { ...read, isDraft: false });
-    expect(el(sent, 'status').textContent).toBe('This draft has already been sent.');
-    expect(names(sent)).toEqual(['get-mail-message', 'get-mail-message']);
-
-    // An old view shown again finds out on its own first read
-    const old = await open(mePage, draft, undefined, everything, { ...read, isDraft: false });
-    expect(el(old, 'status').textContent).toBe('This draft has already been sent.');
-  });
-
-  it('says Sent, drops both buttons and tells the model, without the subject', async () => {
-    const host = await open(mePage);
-    await clickSend(host);
-    host.answer('tools/call', text({ success: true }));
-    await host.flush();
-    expect(el(host, 'status').textContent).toBe('Sent.');
-    expect(el(host, 'send').hidden).toBe(true);
     expect(el(host, 'open').hidden).toBe(true);
-    const update = host.request('ui/update-model-context')!;
-    expect(update.params.content[0].text).toContain('AAMkDraft=');
-    expect(update.params.content[0].text).not.toContain('Quarterly');
+    expect(el(host, 'manual').hidden).toBe(false);
   });
 
-  it('counts an empty success as sent: Graph answers a send with no body', async () => {
-    const host = await open(mePage);
-    await clickSend(host);
-    host.answer('tools/call', { content: [] });
-    await host.flush();
-    expect(el(host, 'status').textContent).toBe('Sent.');
-  });
-
-  it('leaves the model alone when the host takes no context updates', async () => {
-    const host = await open(mePage, draft, {}, { serverTools: {} });
-    await clickSend(host);
-    host.answer('tools/call', text({ success: true }));
-    await host.flush();
-    expect(host.requests('ui/update-model-context')).toEqual([]);
-  });
-
-  it('shows why a send failed and lets the user try again', async () => {
-    const host = await open(mePage);
-    await clickSend(host);
-    host.answer('tools/call', { ...text({ error: 'Mail.Send is missing' }), isError: true });
-    await host.flush();
-    expect(el(host, 'status').textContent).toBe('Mail.Send is missing');
-    expect(el(host, 'status').classList.contains('error')).toBe(true);
-    expect(el(host, 'send').disabled).toBe(false);
-    el(host, 'send').click();
-    expect(calls(host)).toHaveLength(4);
-  });
-
-  it('waits out a slow approval instead of reporting a failed send', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const host = await open(mePage);
-    await clickSend(host);
-    await vi.advanceTimersByTimeAsync(300_000);
-    expect(el(host, 'status').textContent).toBe('Sending...');
-    host.answer('tools/call', text({ success: true }));
-    await host.flush();
-    expect(el(host, 'status').textContent).toBe('Sent.');
-  });
-
-  it('gives up after 10 minutes without an answer, and says to check Sent Items', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const host = await open(mePage);
-    await clickSend(host);
-    const sendCall = host.request('tools/call')!;
-    await vi.advanceTimersByTimeAsync(600_000);
-    expect(el(host, 'status').textContent).toBe(
-      'No answer from the host. Check Sent Items before you try again.'
-    );
-    expect(host.sent).toContainEqual({
-      jsonrpc: '2.0',
-      method: 'notifications/cancelled',
-      params: { requestId: sendCall.id, reason: 'Timed out' },
-    });
-    expect(el(host, 'send').disabled).toBe(false);
-  });
-
-  it('offers no Send, and shows only Graph’s preview, without the tools to read and send', async () => {
+  it('previews the creation result and can open its link when there is no read tool', async () => {
     const host = await open(draftsOnlyPage);
     expect(calls(host)).toEqual([]);
     expect(el(host, 'body').textContent).toBe(draft.bodyPreview);
-    expect(el(host, 'send').hidden).toBe(true);
-    expect(el(host, 'status').textContent).toBe(
-      'To send it, open it in Outlook or ask in the chat.'
-    );
+    expect(el(host, 'open').hidden).toBe(false);
+    el(host, 'open').click();
+    expect(host.request('ui/open-link')!.params).toEqual({ url: draft.webLink });
+    host.answer('ui/open-link', {});
+    await host.flush();
   });
 
-  it('reads and shows the whole draft, without Send, when this server registers no send tool', async () => {
-    const host = await open(getOnlyPage);
-    expect(names(host)).toEqual(['get-mail-message']);
-    expect(el(host, 'body').textContent).toBe(read.body.content);
-    expect(el(host, 'send').hidden).toBe(true);
-    expect(el(host, 'status').textContent).toBe(
-      'To send it, open it in Outlook or ask in the chat.'
-    );
-  });
-
-  it('offers no Send without the tool that reads the draft again', async () => {
-    const host = await open(sendOnlyPage);
-    expect(calls(host)).toEqual([]);
-    expect(el(host, 'send').hidden).toBe(true);
-  });
-
-  it('offers no Send when the host cannot call tools', async () => {
-    const host = await open(mePage, draft, {}, {});
-    expect(calls(host)).toEqual([]);
-    expect(el(host, 'send').hidden).toBe(true);
+  it('shows manual Outlook guidance when the host does not support opening links', async () => {
+    const host = await open(mePage, draft, {}, { serverTools: {} });
     expect(el(host, 'open').hidden).toBe(true);
-    expect(el(host, 'status').textContent).toBe('Ask in the chat to send it.');
+    expect(el(host, 'manual').hidden).toBe(false);
+    el(host, 'open').click();
+    expect(host.requests('ui/open-link')).toEqual([]);
   });
 
-  it('reads a draft with no recipients again on a click, and sends it once it has some', async () => {
-    const empty = { ...read, toRecipients: [], ccRecipients: [] };
-    const host = await open(mePage, draft, undefined, everything, empty);
-    expect(el(host, 'fields').textContent).toBe('ToNobody yet');
-    expect(el(host, 'status').textContent).toBe('This draft has no recipients yet.');
-    expect(el(host, 'send').disabled).toBe(false);
-
-    // Still nobody to send to: the click only read it again
-    await clickSend(host, empty);
-    expect(names(host)).toEqual(['get-mail-message', 'get-mail-message']);
-    expect(el(host, 'status').textContent).toBe('This draft has no recipients yet.');
-
-    // The model has added Bob since
-    const withBob = { ...read, changeKey: 'CQAAABYAAAA2' };
-    await clickSend(host, withBob);
-    expect(el(host, 'fields').textContent).toContain('Bob Builder <bob@example.com>');
-    expect(el(host, 'status').textContent).toBe(
-      'The draft changed since it was shown. Check it and press Send again.'
-    );
-    await clickSend(host, withBob);
-    expect(names(host)).toEqual([
-      'get-mail-message',
-      'get-mail-message',
-      'get-mail-message',
-      'get-mail-message',
-      'send-draft-message',
-    ]);
+  it.each([
+    undefined,
+    'not a URL',
+    'http://outlook.office365.com/owa/?ItemID=AAMkDraft%3D',
+    'https://example.com/owa/?ItemID=AAMkDraft%3D',
+    'https://outlook.office365.com/mail/',
+  ])('shows manual guidance when the saved item has no supported link (%s)', async (webLink) => {
+    const host = await open(mePage, draft, undefined, everything, { ...read, webLink });
+    expect(el(host, 'open').hidden).toBe(true);
+    expect(el(host, 'manual').hidden).toBe(false);
+    el(host, 'open').click();
+    expect(host.requests('ui/open-link')).toEqual([]);
   });
 
   it('shows the error when the draft could not be created', async () => {
@@ -685,7 +534,7 @@ describe('mail draft view', () => {
     });
     await host.flush();
     expect(el(host, 'status').textContent).toBe('Invalid recipient');
-    expect(el(host, 'send').hidden).toBe(true);
+    expect(el(host, 'open').hidden).toBe(true);
     expect(calls(host)).toEqual([]);
   });
 
@@ -703,7 +552,7 @@ describe('mail draft view', () => {
     await host.flush();
     expect(el(host, 'subject').textContent).toBe('Quarterly numbers');
     expect(el(host, 'body').textContent).toBe(read.body.content);
-    expect(el(host, 'send').hidden).toBe(false);
+    expect(el(host, 'open').hidden).toBe(false);
   });
 
   it('says so when the result has no draft in it', async () => {
@@ -711,14 +560,18 @@ describe('mail draft view', () => {
     expect(el(host, 'status').textContent).toBe(
       'The result does not include the draft, so it is not shown here.'
     );
-    expect(el(host, 'send').hidden).toBe(true);
     expect(el(host, 'open').hidden).toBe(true);
   });
 
-  it('opens the draft in Outlook through the host', async () => {
+  it('falls back to manual guidance if the host cannot open the draft', async () => {
     const host = await open(mePage);
     el(host, 'open').click();
-    expect(host.request('ui/open-link')!.params).toEqual({ url: draft.webLink });
+    host.answer('ui/open-link', { isError: true });
+    await host.flush();
+    expect(el(host, 'status').textContent).toBe('Could not open the draft in Outlook.');
+    expect(el(host, 'manual').hidden).toBe(false);
+    expect(el(host, 'open').hidden).toBe(true);
+    expect(names(host)).toEqual(['get-mail-message']);
   });
 });
 

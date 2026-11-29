@@ -131,14 +131,14 @@ describe('MCP Apps', () => {
     expect(pageConfig(page.text)).toEqual({ toolName: browser, tools: {} });
   });
 
-  it('gives the mail view only the tools that are registered too', async () => {
+  it('only binds the registered read tool, even when direct send is registered', async () => {
     const all = await connectTools({
       mcpApps: true,
       enabledTools: '^(create-draft-email|get-mail-message|send-draft-message)$',
     });
     expect(await servedConfig(all, 'mail-draft', 'create-draft-email')).toEqual({
       toolName: 'create-draft-email',
-      tools: { get: 'get-mail-message', send: 'send-draft-message' },
+      tools: { get: 'get-mail-message' },
     });
     expect(await toolMeta(all, 'send-draft-message')).toBeUndefined();
     expect(await toolMeta(all, 'get-mail-message')).toBeUndefined();
@@ -147,11 +147,8 @@ describe('MCP Apps', () => {
       mcpApps: true,
       enabledTools: '^(create-draft-email|send-draft-message)$',
     });
-    expect((await servedConfig(noGet, 'mail-draft', 'create-draft-email')).tools).toEqual({
-      send: 'send-draft-message',
-    });
+    expect((await servedConfig(noGet, 'mail-draft', 'create-draft-email')).tools).toEqual({});
 
-    // A deployment that may draft but not send gets no Send button
     const draftsOnly = await connectTools({ mcpApps: true, enabledTools: '^create-draft-email$' });
     expect((await servedConfig(draftsOnly, 'mail-draft', 'create-draft-email')).tools).toEqual({});
   });
@@ -171,11 +168,10 @@ describe('MCP Apps', () => {
     );
     expect((await servedConfig(client, 'mail-draft', 'create-reply-draft')).tools).toEqual({
       get: 'get-mail-message',
-      send: 'send-draft-message',
     });
     expect(
       (await servedConfig(client, 'mail-draft', 'create-shared-mailbox-reply-draft')).tools
-    ).toEqual({ get: 'get-shared-mailbox-message', send: 'send-shared-mailbox-draft' });
+    ).toEqual({ get: 'get-shared-mailbox-message' });
   });
 
   it('registers no view when its tool is filtered out', async () => {
@@ -235,7 +231,6 @@ describe('MCP Apps', () => {
     );
     expect((await servedConfig(withSend, 'mail-draft', 'create-draft-email')).tools).toEqual({
       get: 'get-mail-message',
-      send: 'send-draft-message',
     });
   });
 
