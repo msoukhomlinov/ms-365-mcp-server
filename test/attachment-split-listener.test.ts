@@ -66,6 +66,34 @@ import logger from '../src/logger.js';
 
 const MAIL_ATTACHMENT = '/me/messages/AAA/attachments/BBB/$value';
 const ATTACHMENT_BODY = 'PDFBYTES';
+const MCP_HOST = '127.0.0.1';
+const ATTACHMENT_HOST = '127.0.0.2';
+
+function canBindSecondaryLoopback(): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once('error', (error: Error & { code?: string }) => {
+      if (error.code === 'EADDRNOTAVAIL') resolve(false);
+      else reject(error);
+    });
+    probe.listen(0, ATTACHMENT_HOST, () => {
+      probe.close((error) => (error ? reject(error) : resolve(true)));
+    });
+  });
+}
+
+// Linux CI must run these checks. On other hosts, use the real second loopback
+// address if available; an unsupported bind is the only reason to skip.
+const hasSecondaryLoopback = process.platform === 'linux' || (await canBindSecondaryLoopback());
+const secondaryLoopbackSkipReason = hasSecondaryLoopback
+  ? ''
+  : ` (${ATTACHMENT_HOST} is not available to bind)`;
+
+function fetchListener(url: string, options?: Parameters<typeof fetch>[1]): Promise<Response> {
+  return fetch(url, { ...options, signal: AbortSignal.timeout(1_000) });
+}
+
+const connectionRefused = { cause: { code: 'ECONNREFUSED' } };
 
 /**
  * Two ports nothing is listening on.
@@ -283,9 +311,8 @@ describe('--attachment-port (split attachment listener)', () => {
    * addresses; a port reserved on one loopback address says nothing about the
    * other.
    */
-  describe('--attachment-host: the two listeners on different interfaces', () => {
-    const MCP_HOST = '127.0.0.1';
-    const ATTACHMENT_HOST = '127.0.0.2';
+  const describeSeparateHosts = describe.skipIf(!hasSecondaryLoopback);
+  describeSeparateHosts(`separate listener hosts${secondaryLoopbackSkipReason}`, () => {
     let mcpPort: number;
     let attachmentPort: number;
 
@@ -303,13 +330,13 @@ describe('--attachment-port (split attachment listener)', () => {
 
     it('serves the attachment route on the attachment host, and the MCP app on its own', async () => {
       const ticket = mintTicket();
-      const attachment = await fetch(
+      const attachment = await fetchListener(
         `http://${ATTACHMENT_HOST}:${attachmentPort}/attachment?t=${encodeURIComponent(ticket)}`
       );
       expect(attachment.status).toBe(200);
       expect(await attachment.text()).toBe(ATTACHMENT_BODY);
 
-      expect((await fetch(`http://${MCP_HOST}:${mcpPort}/`)).status).toBe(200);
+      expect((await fetchListener(`http://${MCP_HOST}:${mcpPort}/`)).status).toBe(200);
     });
 
     it('does not answer the MCP port on the attachment interface', async () => {
@@ -317,14 +344,16 @@ describe('--attachment-port (split attachment listener)', () => {
       // has no socket to talk to on the MCP port -- not a 404, not a 401, no
       // listener. Under --trust-proxy-auth a reachable /mcp would need no
       // credential at all, so "refused" is the only answer worth asserting.
-      await expect(fetch(`http://${ATTACHMENT_HOST}:${mcpPort}/`)).rejects.toThrow();
+      await expect(fetchListener(`http://${ATTACHMENT_HOST}:${mcpPort}/`)).rejects.toMatchObject(
+        connectionRefused
+      );
       await expect(
-        fetch(`http://${ATTACHMENT_HOST}:${mcpPort}/mcp`, {
+        fetchListener(`http://${ATTACHMENT_HOST}:${mcpPort}/mcp`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
         })
-      ).rejects.toThrow();
+      ).rejects.toMatchObject(connectionRefused);
     });
 
     it('does not answer the attachment port on the MCP interface, and burns no ticket doing it', async () => {
@@ -333,14 +362,16 @@ describe('--attachment-port (split attachment listener)', () => {
       expect(store.size()).toBe(1);
 
       await expect(
-        fetch(`http://${MCP_HOST}:${attachmentPort}/attachment?t=${encodeURIComponent(ticket)}`)
-      ).rejects.toThrow();
+        fetchListener(
+          `http://${MCP_HOST}:${attachmentPort}/attachment?t=${encodeURIComponent(ticket)}`
+        )
+      ).rejects.toMatchObject(connectionRefused);
 
       // Same standard of proof as the shared-host case: a refused connection
       // could in principle have been a listener that accepted, ran the handler
       // and reset. An intact, still-redeemable ticket proves nothing ran.
       expect(store.size()).toBe(1);
-      const redeemed = await fetch(
+      const redeemed = await fetchListener(
         `http://${ATTACHMENT_HOST}:${attachmentPort}/attachment?t=${encodeURIComponent(ticket)}`
       );
       expect(redeemed.status).toBe(200);
@@ -361,29 +392,65 @@ describe('--attachment-port (split attachment listener)', () => {
     });
   });
 
+  it('binds an explicit attachment host instead of inheriting the MCP wildcard', async () => {
+    const [mcpPort, attachmentPort] = await reserveFreePorts(2, '0.0.0.0');
+    process.env.MS365_MCP_ATTACHMENT_URL_BASE = `http://m365-mcp:${attachmentPort}`;
+    const server = await start({
+      http: `:${mcpPort}`,
+      trustProxyAuth: true,
+      enableAttachmentUrls: true,
+      attachmentPort: String(attachmentPort),
+      attachmentHost: MCP_HOST,
+    });
+
+    // Read the real bound socket; a successful loopback request would also
+    // pass for a wildcard listener.
+    expect(server['httpServers'].map((listener) => listener.address())).toContainEqual(
+      expect.objectContaining({ address: MCP_HOST, port: attachmentPort })
+    );
+  });
+
   describe('without --attachment-host: unchanged inheritance of the MCP host', () => {
-    it('binds the attachment listener to the host --http bound, and to nothing else', async () => {
-      const [mcpPort, attachmentPort] = await reserveFreePorts(2, '0.0.0.0');
-      process.env.MS365_MCP_ATTACHMENT_URL_BASE = `http://m365-mcp:${attachmentPort}`;
-      await start({
-        http: `127.0.0.1:${mcpPort}`,
-        trustProxyAuth: true,
-        enableAttachmentUrls: true,
-        attachmentPort: String(attachmentPort),
+    describe('with an explicit MCP host', () => {
+      let attachmentPort: number;
+      let server: MicrosoftGraphServer;
+
+      beforeEach(async () => {
+        let mcpPort: number;
+        [mcpPort, attachmentPort] = await reserveFreePorts(2, '0.0.0.0');
+        process.env.MS365_MCP_ATTACHMENT_URL_BASE = `http://m365-mcp:${attachmentPort}`;
+        server = await start({
+          http: `${MCP_HOST}:${mcpPort}`,
+          trustProxyAuth: true,
+          enableAttachmentUrls: true,
+          attachmentPort: String(attachmentPort),
+        });
       });
 
-      const ticket = mintTicket();
-      const inherited = await fetch(
-        `http://127.0.0.1:${attachmentPort}/attachment?t=${encodeURIComponent(ticket)}`
-      );
-      expect(inherited.status).toBe(200);
-      expect(await inherited.text()).toBe(ATTACHMENT_BODY);
+      it('binds the attachment listener to the MCP host and serves attachments there', async () => {
+        expect(server['httpServers'].map((listener) => listener.address())).toContainEqual(
+          expect.objectContaining({ address: MCP_HOST, port: attachmentPort })
+        );
 
-      // Inherited, not widened: absent --attachment-host must not quietly put
-      // the uncredentialed surface on every interface.
-      await expect(fetch(`http://127.0.0.2:${attachmentPort}/attachment`)).rejects.toThrow();
-      expect(vi.mocked(logger.info).mock.calls.map(([message]) => String(message))).toContain(
-        `Attachment listener on 127.0.0.1:${attachmentPort} — serves /attachment only`
+        const ticket = mintTicket();
+        const inherited = await fetchListener(
+          `http://${MCP_HOST}:${attachmentPort}/attachment?t=${encodeURIComponent(ticket)}`
+        );
+        expect(inherited.status).toBe(200);
+        expect(await inherited.text()).toBe(ATTACHMENT_BODY);
+        expect(vi.mocked(logger.info).mock.calls.map(([message]) => String(message))).toContain(
+          `Attachment listener on ${MCP_HOST}:${attachmentPort} — serves /attachment only`
+        );
+      });
+
+      it.skipIf(!hasSecondaryLoopback)(
+        `refuses connections on the other loopback address${secondaryLoopbackSkipReason}`,
+        async () => {
+          // Inherited, not widened: the attachment listener takes only the MCP host.
+          await expect(
+            fetchListener(`http://${ATTACHMENT_HOST}:${attachmentPort}/attachment`)
+          ).rejects.toMatchObject(connectionRefused);
+        }
       );
     });
 
