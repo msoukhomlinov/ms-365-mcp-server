@@ -314,11 +314,16 @@ describe('loopback HTTP bind', () => {
         body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
       });
       expect(res.status).toBe(200);
-      return JSON.stringify(JSON.parse(res.body).result);
+      const content = JSON.parse(res.body).result.content[0];
+      expect(content.type).toBe('text');
+      return content.text;
     }
 
-    const discoverySearch = (port: number) =>
-      callTool(port, 'search-tools', { query: FILE_TOOL, limit: 50 });
+    async function discoverySearchNames(port: number): Promise<string[]> {
+      const result = await callTool(port, 'search-tools', { query: FILE_TOOL, limit: 50 });
+      const { tools } = JSON.parse(result) as { tools: { name: string }[] };
+      return tools.map(({ name }) => name);
+    }
 
     it('keeps the tool off HTTP without the flag', async () => {
       const port = await freePort();
@@ -341,9 +346,9 @@ describe('loopback HTTP bind', () => {
     it('keeps the tool out of discovery search without the flag', async () => {
       const port = await freePort();
       await start({ http: `127.0.0.1:${port}`, discovery: true });
-      const result = await discoverySearch(port);
-      expect(result).toContain('download-bytes');
-      expect(result).not.toContain(FILE_TOOL);
+      const names = await discoverySearchNames(port);
+      expect(names).toContain('download-bytes');
+      expect(names).not.toContain(FILE_TOOL);
       expect(await callTool(port, 'get-tool-schema', { tool_name: FILE_TOOL })).not.toContain(
         'outputPath'
       );
@@ -358,7 +363,7 @@ describe('loopback HTTP bind', () => {
     it('offers the tool through discovery search with the flag', async () => {
       const port = await freePort();
       await start({ http: `127.0.0.1:${port}`, discovery: true, httpLocalFileTools: true });
-      expect(await discoverySearch(port)).toContain(FILE_TOOL);
+      expect(await discoverySearchNames(port)).toContain(FILE_TOOL);
       expect(await callTool(port, 'get-tool-schema', { tool_name: FILE_TOOL })).toContain(
         'outputPath'
       );
