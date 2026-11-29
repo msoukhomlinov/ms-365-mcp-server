@@ -1,7 +1,13 @@
 import { defineConfig } from 'tsup';
 
 export default defineConfig({
-  entry: ['src/**/*.ts', 'src/endpoints.json', 'src/apps/*.html', 'src/apps/*.js'],
+  entry: [
+    'src/**/*.ts',
+    '!src/__tests__/**',
+    'src/endpoints.json',
+    'src/apps/*.html',
+    'src/apps/*.js',
+  ],
   format: ['esm'],
   target: 'es2022',
   outDir: 'dist',

@@ -5,6 +5,7 @@ src/**/*.ts
 !src/generated/README.md
 
 # Development directories
+/dist/__tests__/
 test/
 openapi/
 demo/
