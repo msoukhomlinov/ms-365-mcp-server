@@ -107,6 +107,57 @@ describe('encrypted token cache storage', () => {
     expect(fs.statSync(cachePath).mode & 0o777).toBe(0o600);
   });
 
+  describe('deletion', () => {
+    beforeEach(() => {
+      vi.stubEnv('MS365_MCP_USE_KEYTAR', '1');
+    });
+
+    it('succeeds when neither backend has the record', async () => {
+      await expect(new DefaultTokenCacheStorage().delete('token-cache')).resolves.toBeUndefined();
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('reports filesystem I/O errors after deleting the credential-store record', async () => {
+      const entry = `${SERVICE}/msal-token-cache`;
+      keychain.set(entry, 'cache');
+      fs.writeFileSync(cachePath, 'cache');
+      const error = Object.assign(new Error('unlink failed'), { code: 'EACCES' });
+      const unlink = vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
+        throw error;
+      });
+      try {
+        await expect(new DefaultTokenCacheStorage().delete('token-cache')).rejects.toMatchObject({
+          errors: [error],
+        });
+        expect(unlink).toHaveBeenCalledWith(cachePath);
+        expect(keychain.has(entry)).toBe(false);
+      } finally {
+        unlink.mockRestore();
+      }
+    });
+
+    it('skips an explicitly disabled credential store but still deletes the file', async () => {
+      vi.stubEnv('MS365_MCP_USE_KEYTAR', '0');
+      const entry = `${SERVICE}/msal-token-cache`;
+      keychain.set(entry, 'cache');
+      fs.writeFileSync(cachePath, 'cache');
+
+      await expect(new DefaultTokenCacheStorage().delete('token-cache')).resolves.toBeUndefined();
+      expect(fs.existsSync(cachePath)).toBe(false);
+      expect(keychain.has(entry)).toBe(true);
+    });
+
+    it('still deletes the file when the loaded credential store fails', async () => {
+      keytarAvailable = false;
+      fs.writeFileSync(cachePath, 'cache');
+
+      await expect(new DefaultTokenCacheStorage().delete('token-cache')).rejects.toThrow(
+        'Auth cache deletion failed'
+      );
+      expect(fs.existsSync(cachePath)).toBe(false);
+    });
+  });
+
   describe('without a keychain', () => {
     beforeEach(() => {
       keytarAvailable = false;
@@ -287,7 +338,8 @@ describe('encrypted token cache storage', () => {
       await storage.load('token-cache');
       await expect(storage.save('token-cache', wrapCache('blocked'))).rejects.toThrow();
 
-      await storage.delete('token-cache');
+      vi.stubEnv('MS365_MCP_USE_KEYTAR', '0');
+      await expect(storage.delete('token-cache')).resolves.toBeUndefined();
       const afterLogin = wrapCache('signed-in-again');
       await expect(storage.save('token-cache', afterLogin)).resolves.toBeUndefined();
       expect(await storage.load('token-cache')).toBe(afterLogin);

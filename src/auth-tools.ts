@@ -138,6 +138,7 @@ export function registerAuthTools(
         };
       } catch {
         return {
+          isError: true,
           content: [
             {
               type: 'text',

@@ -1556,25 +1556,40 @@ class AuthManager {
   }
 
   async logout(): Promise<boolean> {
+    const errors: unknown[] = [];
     try {
-      const accounts = await this.msalApp.getTokenCache().getAllAccounts();
+      const cache = this.msalApp.getTokenCache();
+      const accounts = await cache.getAllAccounts();
       for (const account of accounts) {
-        await this.msalApp.getTokenCache().removeAccount(account);
+        await cache.removeAccount(account);
       }
-      this.accessToken = null;
-      this.tokenExpiry = null;
-      this.selectedAccountId = null;
-      // Every account is gone, so the recorded failure goes with them (issue #648)
-      this.loginPersistence = null;
-
-      await this.storage.delete('token-cache');
-      await this.storage.delete('selected-account');
-
-      return true;
     } catch (error) {
-      logger.error(`Error during logout: ${(error as Error).message}`);
-      throw error;
+      errors.push(error);
     }
+
+    this.accessToken = null;
+    this.tokenExpiry = null;
+    this.selectedAccountId = null;
+    // The prior sign-in's persistence result no longer describes this session.
+    this.loginPersistence = null;
+
+    for (const key of ['token-cache', 'selected-account'] as const) {
+      try {
+        await this.storage.delete(key);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
+    if (errors.length > 0) {
+      for (const error of errors) {
+        logger.error(
+          `Error during logout: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+      throw new AggregateError(errors, 'Logout failed');
+    }
+    return true;
   }
 
   // Multi-account support methods

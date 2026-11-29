@@ -20,6 +20,10 @@ vi.mock('../src/logger.js', () => ({
   },
 }));
 
+vi.mock('keytar', () => {
+  throw new Error('native optional module unavailable');
+});
+
 type FakeChild = EventEmitter & {
   stdin: Writable;
   stdout: PassThrough;
@@ -78,6 +82,21 @@ describe('token cache storage', () => {
     vi.unstubAllEnvs();
     vi.useRealTimers();
     Object.defineProperty(process, 'platform', { value: originalPlatform });
+  });
+
+  it('deletes the file when the optional credential-store module cannot load', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ms365-cache-test-'));
+    const cachePath = path.join(dir, 'token-cache.json');
+    vi.stubEnv('MS365_MCP_USE_KEYTAR', '1');
+    vi.stubEnv('MS365_MCP_TOKEN_CACHE_PATH', cachePath);
+    try {
+      fs.writeFileSync(cachePath, 'cache');
+
+      await expect(new DefaultTokenCacheStorage().delete('token-cache')).resolves.toBeUndefined();
+      expect(fs.existsSync(cachePath)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   describe('provider selection', () => {

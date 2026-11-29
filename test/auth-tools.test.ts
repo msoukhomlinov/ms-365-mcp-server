@@ -28,15 +28,20 @@ describe('Auth Tools', () => {
     acquireTokenInteractive: ReturnType<typeof vi.fn>;
     hasExpectedAccount: ReturnType<typeof vi.fn>;
   };
+  let logoutTool: ReturnType<typeof vi.fn>;
   let loginTool: ReturnType<typeof vi.fn>;
   let verifyLoginTool: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    logoutTool = vi.fn();
     loginTool = vi.fn();
     verifyLoginTool = vi.fn();
 
     server = {
       registerTool: vi.fn((name, _config, handler) => {
+        if (name === 'logout') {
+          logoutTool = handler;
+        }
         if (name === 'login') {
           loginTool = handler;
         }
@@ -47,6 +52,7 @@ describe('Auth Tools', () => {
     };
 
     authManager = {
+      logout: vi.fn().mockResolvedValue(true),
       testLogin: vi.fn(),
       acquireTokenByDeviceCode: vi.fn(),
       getUseInteractiveAuth: vi.fn().mockReturnValue(false),
@@ -55,6 +61,25 @@ describe('Auth Tools', () => {
     };
 
     registerAuthTools(server, authManager);
+  });
+
+  describe('logout tool', () => {
+    it('reports successful logout when cleanup succeeds', async () => {
+      const result = await logoutTool({});
+
+      expect(authManager.logout).toHaveBeenCalledOnce();
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0].text).toBe(JSON.stringify({ message: 'Logged out successfully' }));
+    });
+
+    it('returns a tool error without exposing storage details when cleanup fails', async () => {
+      authManager.logout.mockRejectedValueOnce(new Error('EACCES: unlink /private/token-cache'));
+
+      await expect(logoutTool({})).resolves.toEqual({
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ error: 'Logout failed' }) }],
+      });
+    });
   });
 
   describe('login tool', () => {

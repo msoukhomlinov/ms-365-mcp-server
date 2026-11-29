@@ -860,22 +860,33 @@ export class DefaultTokenCacheStorage implements TokenCacheStorage {
 
   async delete(key: TokenCacheStorageKey): Promise<void> {
     assertValidKey(key);
+    const errors: unknown[] = [];
     try {
       const kt = await getKeytar();
       if (kt) {
+        // A false result means the entry was already absent; backend failures reject.
         await kt.deletePassword(SERVICE_NAME, storageAccountForKey(key));
       }
     } catch (error) {
-      logger.warn(`Keychain deletion failed for ${key}: ${(error as Error).message}`);
+      errors.push(error);
+      logger.warn(
+        `Keychain deletion failed for ${key}: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
 
-    const cachePath = filePathForKey(key);
     try {
-      if (fs.existsSync(cachePath)) {
-        fs.unlinkSync(cachePath);
-      }
+      fs.unlinkSync(filePathForKey(key));
     } catch (error) {
-      logger.warn(`File deletion failed for ${key}: ${(error as Error).message}`);
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+        errors.push(error);
+        logger.warn(
+          `File deletion failed for ${key}: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+
+    if (errors.length > 0) {
+      throw new AggregateError(errors, 'Auth cache deletion failed');
     }
   }
 }

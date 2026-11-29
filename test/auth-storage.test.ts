@@ -124,6 +124,28 @@ describe('AuthManager token cache storage', () => {
     expect(storage.delete).toHaveBeenCalledWith('selected-account');
   });
 
+  it.each(['token-cache', 'selected-account', 'MSAL removal'])(
+    'still attempts both storage deletions when %s fails during logout',
+    async (failedStep) => {
+      const failure = new Error('storage I/O failed');
+      const storage = createStorage({
+        delete: vi.fn(async (key) => {
+          if (key === failedStep) throw failure;
+        }),
+      });
+      const { auth, tokenCache } = createAuth(storage);
+      await auth.selectAccount('user@example.com');
+      if (failedStep === 'MSAL removal') tokenCache.removeAccount.mockRejectedValueOnce(failure);
+
+      await expect(auth.logout()).rejects.toMatchObject({ errors: [failure] });
+
+      expect(tokenCache.removeAccount).toHaveBeenCalledWith(account);
+      expect(storage.delete).toHaveBeenNthCalledWith(1, 'token-cache');
+      expect(storage.delete).toHaveBeenNthCalledWith(2, 'selected-account');
+      expect(auth.getSelectedAccountId()).toBeNull();
+    }
+  );
+
   it('rethrows fail-closed storage errors', async () => {
     const storage = createStorage({
       load: vi.fn().mockRejectedValue(new Error('storage unavailable')),
