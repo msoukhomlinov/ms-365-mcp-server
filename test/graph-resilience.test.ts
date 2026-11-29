@@ -235,6 +235,10 @@ describe('fetchWithResilience', () => {
     __resetSharedBreakerForTests();
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   const cfg = {
     maxRetries: 3,
     baseBackoffMs: 1,
@@ -330,55 +334,78 @@ describe('fetchWithResilience', () => {
     vi.unstubAllGlobals();
   });
 
-  it('opens the circuit after threshold consecutive failures and fast-fails subsequent calls', async () => {
-    // 1st call fails 4 times (initial + 3 retries — exhausts retry budget) → breaker records 4 failures.
-    // 2nd call fails the same way → breaker hits threshold 5 and opens.
-    // 3rd call fast-fails with CircuitOpenError.
+  it('keeps throttling local to one call and preserves Retry-After', async () => {
+    const finalThrottle = makeResponse(429);
     const fake = makeFakeFetch([
-      makeResponse(503),
-      makeResponse(503),
-      makeResponse(503),
-      makeResponse(503),
-      makeResponse(503),
-      makeResponse(503),
-      makeResponse(503),
-      makeResponse(503),
+      makeResponse(429, { 'retry-after': '2' }),
+      finalThrottle,
+      makeResponse(200),
     ]);
     vi.stubGlobal('fetch', fake.fetch);
-    const breaker = new CircuitBreaker(5, 30_000, false);
+    const breaker = new CircuitBreaker(1, 30_000, false);
+    const sleep = vi.fn(noSleep);
+    const retryCfg = { ...cfg, maxRetries: 1 };
 
-    await fetchWithResilience('https://graph.microsoft.com/v1.0/me', {}, cfg, breaker, noSleep);
-    await fetchWithResilience('https://graph.microsoft.com/v1.0/me', {}, cfg, breaker, noSleep);
-    expect(breaker.getState().open).toBe(true);
+    const throttled = await fetchWithResilience(
+      'https://graph.microsoft.com/v1.0/me/messages',
+      {},
+      retryCfg,
+      breaker,
+      sleep
+    );
+    expect(throttled).toBe(finalThrottle);
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(2_000);
+    expect(breaker.getState()).toEqual({ failures: 0, openedAt: null, open: false });
 
-    await expect(
-      fetchWithResilience('https://graph.microsoft.com/v1.0/me', {}, cfg, breaker, noSleep)
-    ).rejects.toBeInstanceOf(CircuitOpenError);
-
-    vi.unstubAllGlobals();
-  });
-
-  it('successful response closes a half-open breaker', async () => {
-    const now = vi.fn();
-    const breaker = new CircuitBreaker(1, 1_000, false, now);
-    now.mockReturnValue(0);
-    breaker.recordFailure();
-    expect(breaker.getState().open).toBe(true);
-
-    now.mockReturnValue(2_000); // past cooldown, half-open
-    const fake = makeFakeFetch([makeResponse(200)]);
-    vi.stubGlobal('fetch', fake.fetch);
-    const r = await fetchWithResilience(
-      'https://graph.microsoft.com/v1.0/me',
+    const otherWorkload = await fetchWithResilience(
+      'https://graph.microsoft.com/v1.0/me/events',
       {},
       cfg,
       breaker,
       noSleep
     );
-    expect(r.status).toBe(200);
-    expect(breaker.getState().open).toBe(false);
-    expect(breaker.getState().failures).toBe(0);
-    vi.unstubAllGlobals();
+    expect(otherWorkload.status).toBe(200);
+    expect(fake.calls).toBe(3);
+  });
+
+  it('counts terminal HTTP and network outages once per call before opening', async () => {
+    const networkError = new TypeError('fetch failed');
+    const fake = makeFakeFetch([makeResponse(503), makeResponse(504), networkError, networkError]);
+    vi.stubGlobal('fetch', fake.fetch);
+    const breaker = new CircuitBreaker(2, 30_000, false);
+    const retryCfg = { ...cfg, maxRetries: 1 };
+    const call = () =>
+      fetchWithResilience('https://graph.microsoft.com/v1.0/me', {}, retryCfg, breaker, noSleep);
+
+    expect((await call()).status).toBe(504);
+    expect(breaker.getState()).toEqual({ failures: 1, openedAt: null, open: false });
+
+    await expect(call()).rejects.toBe(networkError);
+    expect(breaker.getState()).toMatchObject({ failures: 2, open: true });
+
+    await expect(call()).rejects.toBeInstanceOf(CircuitOpenError);
+    expect(fake.calls).toBe(4); // two attempts per admitted call, none while open
+  });
+
+  it('a throttled probe leaves breaker state unchanged until a successful probe', async () => {
+    const now = vi.fn().mockReturnValue(0);
+    const breaker = new CircuitBreaker(1, 1_000, false, now);
+    breaker.recordFailure();
+    expect(breaker.getState().open).toBe(true);
+
+    now.mockReturnValue(2_000); // past cooldown, half-open
+    const fake = makeFakeFetch([makeResponse(503), makeResponse(429), makeResponse(200)]);
+    vi.stubGlobal('fetch', fake.fetch);
+    const retryCfg = { ...cfg, maxRetries: 1 };
+    const call = () =>
+      fetchWithResilience('https://graph.microsoft.com/v1.0/me', {}, retryCfg, breaker, noSleep);
+    const halfOpenState = breaker.getState();
+
+    expect((await call()).status).toBe(429);
+    expect(breaker.getState()).toEqual(halfOpenState);
+
+    expect((await call()).status).toBe(200);
+    expect(breaker.getState()).toEqual({ failures: 0, openedAt: null, open: false });
   });
 
   it('aborts the fetch when timeout is exceeded and counts as a network failure', async () => {

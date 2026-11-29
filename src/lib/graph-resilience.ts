@@ -27,8 +27,10 @@ import logger from '../logger.js';
  *     Default 3 retries, override with `MS365_MCP_GRAPH_MAX_RETRIES`.
  *
  *  3. **Circuit breaker** — a process-wide singleton tracks consecutive
- *     failures against `graph.microsoft.com`. After `MS365_MCP_GRAPH_CIRCUIT_THRESHOLD`
- *     failures (default 5) the breaker opens and every subsequent call
+ *     Graph calls that end in HTTP 503 / 504 or a network error. Retry
+ *     attempts do not count separately. HTTP 429 neither counts as a
+ *     failure nor resets the breaker. After `MS365_MCP_GRAPH_CIRCUIT_THRESHOLD`
+ *     failed calls (default 5) the breaker opens and every subsequent call
  *     fast-fails with `CircuitOpenError` for `MS365_MCP_GRAPH_CIRCUIT_COOLDOWN_MS`
  *     (default 30 s) before half-opening for a probe. Prevents flooding
  *     Graph when it is already on fire, and gives the upstream a chance to
@@ -251,7 +253,7 @@ export async function fetchWithResilience(
       clearTimeout(timer);
     }
 
-    // Success path
+    // Non-retriable responses indicate reachability; throttling is neutral.
     if (response !== null && !isRetriableStatus(response.status)) {
       breaker.recordSuccess();
       return response;
@@ -268,7 +270,7 @@ export async function fetchWithResilience(
     // Determine whether to retry
     const canRetry = attempt < config.maxRetries && retryAllowedByMethod;
     if (!canRetry) {
-      breaker.recordFailure();
+      if (!is429) breaker.recordFailure();
       if (response !== null) {
         if (!retryAllowedByMethod && attempt === 0) {
           logger.warn(
@@ -316,7 +318,6 @@ export async function fetchWithResilience(
       }
     }
 
-    breaker.recordFailure();
     attempt += 1;
     await sleep(delayMs);
   }
