@@ -33,6 +33,42 @@ function createGraphClient() {
   );
 }
 
+describe('GraphClient response formatting', () => {
+  const payload = {
+    _headers: { label: 'Notes' },
+    data: { id: 'item-1' },
+    '@odata.nextLink': 'next',
+    '@odata.deltaLink': 'delta',
+    '@odata.count': 1,
+  };
+
+  it('keeps payload fields and filters only non-pagination OData properties', () => {
+    const result = createGraphClient().formatJsonResponse({
+      ...payload,
+      '@odata.context': 'context',
+      data: { ...payload.data, '@odata.type': 'type' },
+    });
+
+    expect(result).toEqual({
+      content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    });
+  });
+
+  it('keeps the entire payload in compact raw output', () => {
+    const rawPayload = { ...payload, '@odata.context': 'context' };
+
+    expect(createGraphClient().formatJsonResponse(rawPayload, true)).toEqual({
+      content: [{ type: 'text', text: JSON.stringify(rawPayload) }],
+    });
+  });
+
+  it('returns only a success indication when output is excluded', () => {
+    expect(createGraphClient().formatJsonResponse(payload, true, true)).toEqual({
+      content: [{ type: 'text', text: '{"success":true}' }],
+    });
+  });
+});
+
 describe('GraphClient audit metadata', () => {
   beforeEach(() => {
     vi.clearAllMocks();
