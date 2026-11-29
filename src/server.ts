@@ -66,6 +66,7 @@ import OboClient from './obo-client.js';
 import { isRejectedAssertion, oboAllowlistRefusal, readOboAllowlist } from './lib/obo-access.js';
 import { requestContext } from './request-context.js';
 import { getSecrets, type AppSecrets } from './secrets.js';
+import { usesLocalMsalAuth } from './startup-pinning.js';
 
 /**
  * Ceiling on array elements plus object keys in one tool call's arguments,
@@ -472,15 +473,8 @@ class MicrosoftGraphServer {
     this.secrets = this.authManager.getAppSecrets?.() ?? (await getSecrets());
     this.version = version;
 
-    // Detect multi-account mode and cache account names for schema enum.
-    // Skip in HTTP bearer mode and BYOT: those requests are authenticated by the
-    // client's OAuth bearer token, so MSAL-cached accounts can never serve them and
-    // advertising an `account` parameter would be misleading (discussion #467).
-    // HTTP with --trust-proxy-auth falls back to the MSAL cache, so account
-    // routing stays available there.
-    const accountRoutingAvailable =
-      (!this.options.http || this.options.trustProxyAuth) && !this.authManager.isOAuthModeEnabled();
-    if (accountRoutingAvailable) {
+    // Only advertise account routing when Graph calls can use the shared MSAL cache.
+    if (usesLocalMsalAuth(this.options, this.authManager.isOAuthModeEnabled())) {
       try {
         this.multiAccount = await this.authManager.isMultiAccount();
         if (this.multiAccount) {
@@ -494,9 +488,7 @@ class MicrosoftGraphServer {
         logger.warn(`Failed to detect multi-account mode: ${(err as Error).message}`);
       }
     } else {
-      logger.info(
-        'Account routing disabled: requests use the OAuth bearer identity, so the "account" parameter is not injected into tool schemas'
-      );
+      logger.info('Account routing disabled: Graph calls do not use a local MSAL account');
     }
 
     if (this.options.httpLocalFileTools && this.options.http) {

@@ -96,7 +96,11 @@ async function main(): Promise<void> {
       }
     }
 
-    const useLocalAuthStorage = !args.appMode && shouldUseLocalAuthStorage(args);
+    // Match AuthManager’s BYOT detection; storage is chosen before the manager is created.
+    const useLocalAuthStorage = shouldUseLocalAuthStorage(
+      args,
+      process.env.MS365_MCP_OAUTH_TOKEN !== undefined
+    );
     const storage = await createTokenCacheStorage({
       allowCommandStorage: useLocalAuthStorage,
       logProvider: useLocalAuthStorage,
