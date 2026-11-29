@@ -18,7 +18,7 @@ function getNonLocalGraphAuth(args: CommandOptions, byotEnabled: boolean): strin
   return null;
 }
 
-export function usesLocalMsalAuth(args: CommandOptions, byotEnabled: boolean): boolean {
+function usesLocalMsalAuth(args: CommandOptions, byotEnabled: boolean): boolean {
   return getNonLocalGraphAuth(args, byotEnabled) === null;
 }
 
@@ -55,7 +55,8 @@ export function shouldAssertExpectedAccountAtStartup(
 export function shouldUseLocalAuthStorage(args: CommandOptions, byotEnabled: boolean): boolean {
   return (
     !args.appMode &&
-    (usesLocalMsalAuth(args, byotEnabled) ||
+    (!args.http ||
+      usesLocalMsalAuth(args, byotEnabled) ||
       Boolean(args.enableAuthTools) ||
       isLocalAccountCommand(args))
   );

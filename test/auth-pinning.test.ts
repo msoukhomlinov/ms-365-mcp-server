@@ -233,7 +233,7 @@ describe('expected account startup behavior', () => {
     ['trusted proxy', proxy, false, true, true, null],
     ['direct Graph bearer', { http: true }, false, false, false, '--http uses'],
     ['OBO', { http: true, obo: true }, false, false, false, '--obo exchanges'],
-    ['stdio BYOT', {}, true, false, false, 'MS365_MCP_OAUTH_TOKEN'],
+    ['stdio BYOT', {}, true, true, false, 'MS365_MCP_OAUTH_TOKEN'],
     ['trusted proxy BYOT', proxy, true, false, false, 'MS365_MCP_OAUTH_TOKEN'],
     ['app mode', { appMode: true }, false, false, false, '--app-mode'],
     ['HTTP auth tools', { http: true, enableAuthTools: true }, false, true, false, '--http uses'],
